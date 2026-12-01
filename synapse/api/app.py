@@ -705,32 +705,144 @@ async def perf_stats(request: Request):
         "router": stats,
         "protocol_version": PROTOCOL_VERSION,
     }
+@app.get("/api/v1/ha/status")
 async def ha_status(request: Request):
     container = getattr(request.app.state, "container", None)
     health = await (container.health() if container is not None else {"status": "unknown"})
+    manager = None
+    try:
+        from synapse.ha.failover import get_ha_manager
+        manager = get_ha_manager()
+        await manager.check_all()
+    except Exception:
+        manager = None
     return {
-        "mode": "single_node",
+        "mode": "health_based_routing",
         "node_id": os.getenv("SYNAPSE_NODE_ID", "local-node"),
         "region": os.getenv("SYNAPSE_REGION", "local"),
         "health": health.get("status", "unknown"),
-        "failover": "manual",
+        "failover": "automatic",
+        "nodes": manager.nodes() if manager is not None else [],
         "protocol_version": PROTOCOL_VERSION,
     }
 
 
+@app.get("/api/v1/ha/nodes")
+async def ha_nodes() -> dict[str, Any]:
+    from synapse.ha.failover import get_ha_manager
+
+    manager = get_ha_manager()
+    await manager.check_all()
+    return {"nodes": manager.nodes(), "protocol_version": PROTOCOL_VERSION}
+
+
+@app.post("/api/v1/ha/route")
+async def ha_route() -> dict[str, Any]:
+    from synapse.ha.failover import get_ha_manager
+
+    manager = get_ha_manager()
+    node = await manager.route()
+    if node is None:
+        raise HTTPException(status_code=503, detail="No healthy node available")
+    return {"node_id": node.node_id, "endpoint": node.endpoint, "protocol_version": PROTOCOL_VERSION}
+
+
+@app.post("/api/v1/ha/quorum")
+async def ha_quorum(key: str, value: str) -> dict[str, Any]:
+    from synapse.ha.failover import get_ha_manager
+
+    manager = get_ha_manager()
+    return await manager.quorum_update(key, value)
+
+
+@app.post("/api/v1/ha/drain/{node_id}")
+async def ha_drain(node_id: str) -> dict[str, Any]:
+    from synapse.ha.failover import get_ha_manager
+
+    manager = get_ha_manager()
+    ok = manager.drain(node_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Node not found")
+    return {"node_id": node_id, "status": "draining", "protocol_version": PROTOCOL_VERSION}
+
+
+@app.post("/api/v1/ha/activate/{node_id}")
+async def ha_activate(node_id: str) -> dict[str, Any]:
+    from synapse.ha.failover import get_ha_manager
+
+    manager = get_ha_manager()
+    ok = manager.activate(node_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Node not found")
+    return {"node_id": node_id, "status": "healthy", "protocol_version": PROTOCOL_VERSION}
+
+
 @app.get("/api/v1/audit/export")
-async def audit_export(request: Request, limit: int = 1000):
-    limit = max(1, min(limit, 10000))
+async def audit_export(
+    request: Request,
+    format: str = "json",
+    event: str | None = None,
+    session_id: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    limit: int = 1000,
+    retention_days: int | None = None,
+):
+    limit = max(1, min(limit, 100000))
     store = _store(request.app)
     events = []
     try:
         for session in store.list_sessions():
             sid = session.get("id") if isinstance(session, dict) else None
-            if sid:
-                events.extend(store.list_events(sid, 0))
+            if session_id and sid != session_id:
+                continue
+            for ev in store.list_events(sid, 0) if sid else []:
+                ev = dict(ev)
+                ev.setdefault("session_id", sid)
+                if event and ev.get("event_type") != event and ev.get("event") != event:
+                    continue
+                if since and str(ev.get("timestamp", "")) < since:
+                    continue
+                if until and str(ev.get("timestamp", "")) > until:
+                    continue
+                # GDPR/SOC2 control mapping for common audit events.
+                name = str(ev.get("event_type") or ev.get("event") or "")
+                controls = {
+                    "approval_required": ["SOC2-CC6.1", "GDPR-32"],
+                    "invocation_finished": ["SOC2-CC7.2", "GDPR-30"],
+                    "checkpoint_created": ["SOC2-CC8.1", "GDPR-32"],
+                    "capability_granted": ["SOC2-CC6.1", "GDPR-25"],
+                }.get(name, ["SOC2-CC7.2"])
+                ev["compliance_controls"] = controls
+                events.append(ev)
     except Exception:
         events = []
-    return {"events": events[:limit], "count": len(events), "protocol_version": PROTOCOL_VERSION}
+    # Retention: drop events older than retention_days (default 90).
+    days = retention_days or int(os.getenv("SYNAPSE_AUDIT_RETENTION_DAYS", "90"))
+    cutoff = None
+    try:
+        from datetime import datetime, timedelta, timezone
+
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    except Exception:
+        cutoff = None
+    if cutoff:
+        events = [e for e in events if str(e.get("timestamp", "")) >= cutoff]
+    events = events[:limit]
+    if format.lower() == "csv":
+        import csv
+        import io
+
+        buf = io.StringIO()
+        fieldnames = sorted({k for e in events for k in e.keys()})
+        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer.writeheader()
+        for e in events:
+            writer.writerow({k: e.get(k) for k in fieldnames})
+        from fastapi.responses import Response
+
+        return Response(content=buf.getvalue(), media_type="text/csv")
+    return {"events": events, "count": len(events), "retention_days": days, "protocol_version": PROTOCOL_VERSION}
 async def get_status(request: Request):
     from synapse.runtime.container import get_runtime_container
     container = getattr(request.app.state, "container", None) or get_runtime_container()
