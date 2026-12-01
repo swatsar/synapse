@@ -63,6 +63,137 @@ def load_runtime_config_values() -> dict[str, Any]:
         return {}
 
 
+def save_runtime_config_values(values: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Atomically persist a new revision of runtime preferences."""
+    db = _connect()
+    try:
+        row = db.execute("SELECT revision, values_json FROM runtime_config WHERE id=1").fetchone()
+        current = json.loads(row["values_json"])
+        current.update(values)
+        revision = int(row["revision"]) + 1
+        db.execute(
+            "UPDATE runtime_config SET revision=?, values_json=? WHERE id=1",
+            (revision, json.dumps(current, sort_keys=True)),
+        )
+        db.commit()
+        return revision, current
+    finally:
+        db.close()
+
+
+async def _gated_config_update(values: dict[str, Any], idempotency_key, approval_id):
+    from synapse.core.invocation import (
+        ApprovalReference,
+        InvocationRequest,
+        InvocationStatus,
+        action_fingerprint,
+    )
+    from synapse.api.invocation_service import get_invocation_service
+    from synapse.security.principal import operator_principal
+
+    service = get_invocation_service()
+    approval = None
+    if approval_id:
+        approval = ApprovalReference(
+            approval_id=approval_id,
+            fingerprint=action_fingerprint("routing", "update_policy", {"values": values}),
+        )
+    result = await service.invoke(
+        InvocationRequest(
+            principal=operator_principal(
+                service.capability_manager,
+                workspace_root=service.workspace_root,
+                principal_id="api-operator",
+            ),
+            action_type="routing",
+            action_name="update_policy",
+            params={"values": values},
+            idempotency_key=idempotency_key,
+            approval=approval,
+            workspace_id=str(service.workspace_root),
+        )
+    )
+    if not result.success:
+        detail = {
+            "status": result.status.value,
+            "error": result.error,
+            "requires_approval": bool(result.requires_approval),
+            "invocation_receipt": result.receipt,
+        }
+        if result.status is InvocationStatus.APPROVAL_REQUIRED:
+            detail.update(result.result or {})
+        code = (
+            403
+            if result.status in (InvocationStatus.DENIED, InvocationStatus.APPROVAL_REQUIRED)
+            else 404 if result.status is InvocationStatus.NOT_FOUND
+            else 409 if result.status is InvocationStatus.CONFLICT else 502
+        )
+        raise HTTPException(status_code=code, detail=detail)
+    return result.result or {}
+
+
+async def _gated_model_invoke(
+    action: str,
+    params: dict[str, Any],
+    *,
+    idempotency_key: str | None,
+    approval_id: str | None,
+    resource_scope: tuple[str, ...],
+):
+    from synapse.core.invocation import (
+        ApprovalReference,
+        InvocationRequest,
+        InvocationStatus,
+        action_fingerprint,
+    )
+    from synapse.api.invocation_service import get_invocation_service
+    from synapse.security.principal import operator_principal
+
+    service = get_invocation_service()
+    approval = None
+    if approval_id:
+        approval = ApprovalReference(
+            approval_id=approval_id,
+            fingerprint=action_fingerprint("model", action, params),
+        )
+    result = await service.invoke(
+        InvocationRequest(
+            principal=operator_principal(
+                service.capability_manager,
+                workspace_root=service.workspace_root,
+                principal_id="api-operator",
+            ),
+            action_type="model",
+            action_name=action,
+            params=params,
+            idempotency_key=idempotency_key,
+            approval=approval,
+            resource_scope=resource_scope,
+            workspace_id=str(service.workspace_root),
+        )
+    )
+    if not result.success:
+        detail = {
+            "status": result.status.value,
+            "error": result.error,
+            "requires_approval": bool(result.requires_approval),
+            "invocation_receipt": result.receipt,
+        }
+        if result.status is InvocationStatus.APPROVAL_REQUIRED:
+            detail.update(result.result or {})
+        code = (
+            403
+            if result.status
+            in (InvocationStatus.DENIED, InvocationStatus.APPROVAL_REQUIRED)
+            else 404 if result.status is InvocationStatus.NOT_FOUND
+            else 409 if result.status is InvocationStatus.CONFLICT
+            else 504 if result.status is InvocationStatus.TIMEOUT
+            else 502
+        )
+        raise HTTPException(status_code=code, detail=detail)
+    return {**(result.result or {}), "invocation_receipt": result.receipt}
+
+
 @router.get("")
 async def get_runtime_config() -> dict[str, Any]:
     db = _connect()
@@ -74,19 +205,20 @@ async def get_runtime_config() -> dict[str, Any]:
 
 
 @router.put("")
-async def update_runtime_config(data: RuntimeConfigUpdate) -> dict[str, Any]:
+async def update_runtime_config(
+    data: RuntimeConfigUpdate,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
     values = {key: value for key, value in data.model_dump().items() if value is not None}
-    db = _connect()
-    try:
-        row = db.execute("SELECT revision, values_json FROM runtime_config WHERE id=1").fetchone()
-        current = json.loads(row["values_json"])
-        current.update(values)
-        revision = int(row["revision"]) + 1
-        db.execute("UPDATE runtime_config SET revision=?, values_json=? WHERE id=1", (revision, json.dumps(current, sort_keys=True)))
-        db.commit()
-        return {"revision": revision, "values": current, "saved": True, "applied": True, "restart_required": False, "protocol_version": PROTOCOL_VERSION}
-    finally:
-        db.close()
+    result = await _gated_config_update(values, idempotency_key, approval_id)
+    return {
+        **result,
+        "saved": True,
+        "applied": True,
+        "restart_required": False,
+        "protocol_version": PROTOCOL_VERSION,
+    }
 
 
 class ModelDeclareRequest(BaseModel):
@@ -107,48 +239,97 @@ async def list_models() -> dict[str, Any]:
 
 
 @router.post("/models")
-async def declare_model(data: ModelDeclareRequest) -> dict[str, Any]:
-    manifest = get_model_registry().declare(ModelManifest(**data.model_dump()))
-    return {"model": manifest.model_dump(), "protocol_version": PROTOCOL_VERSION}
+async def declare_model(
+    data: ModelDeclareRequest,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    result = await _gated_model_invoke(
+        "declare",
+        data.model_dump(),
+        idempotency_key=idempotency_key,
+        approval_id=approval_id,
+        resource_scope=(),
+    )
+    return {**result, "protocol_version": PROTOCOL_VERSION}
 
 
-def _download_model(model_id: str) -> dict[str, Any]:
-    registry = get_model_registry()
-    try:
-        manifest = registry.download(model_id)
-    except KeyError as exc:
-        # If model files already exist on disk but aren't declared, auto-discover and adopt them
-        try:
-            found = registry.find_local_artifact(model_id)
-            if found is not None:
-                manifest = registry.declare(ModelManifest(
-                    model_id=model_id,
-                    source=model_id,
-                    revision="main",
-                    local_path=str(found),
-                    status="downloaded",
-                ))
-                return {"model": manifest.model_dump(), "protocol_version": PROTOCOL_VERSION}
-        except Exception:
-            pass
-        raise HTTPException(status_code=404, detail="Model is not declared") from exc
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Model download unavailable: {exc}") from exc
-    return {"model": manifest.model_dump(), "protocol_version": PROTOCOL_VERSION}
+async def _download_model(
+    model_id: str,
+    *,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    from synapse.api.invocation_service import get_invocation_service
+
+    service = get_invocation_service()
+    result = await _gated_model_invoke(
+        "download",
+        {"model_id": model_id},
+        idempotency_key=idempotency_key,
+        approval_id=approval_id,
+        resource_scope=(str(service.workspace_root),),
+    )
+    return {**result, "protocol_version": PROTOCOL_VERSION}
 
 
 @router.post("/models/download")
-async def download_model_by_body(data: ModelDownloadRequest) -> dict[str, Any]:
-    """Download by JSON body.
-
-    Hugging Face repo ids contain a slash (``Qwen/Qwen2.5-...``). Sending such
-    an id in a URL path is ambiguous for clients/proxies and produced a 404
-    before the handler was reached. The body form is the reliable contract.
-    """
-    return _download_model(data.model_id)
+async def download_model_by_body(
+    data: ModelDownloadRequest,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Download by JSON body (gated by an action manifest)."""
+    return await _download_model(
+        data.model_id, approval_id=approval_id, idempotency_key=idempotency_key
+    )
 
 
 @router.post("/models/{model_id:path}/download")
-async def download_model(model_id: str) -> dict[str, Any]:
+async def download_model(
+    model_id: str,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
     """Backwards-compatible path endpoint that also accepts repo ids with ``/``."""
-    return _download_model(model_id)
+    return await _download_model(
+        model_id, approval_id=approval_id, idempotency_key=idempotency_key
+    )
+
+
+@router.post("/models/{model_id:path}/activate")
+async def activate_model(
+    model_id: str,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    from synapse.api.invocation_service import get_invocation_service
+
+    service = get_invocation_service()
+    result = await _gated_model_invoke(
+        "activate",
+        {"model_id": model_id},
+        idempotency_key=idempotency_key,
+        approval_id=approval_id,
+        resource_scope=(str(service.workspace_root),),
+    )
+    return {**result, "protocol_version": PROTOCOL_VERSION}
+
+
+@router.delete("/models/{model_id:path}")
+async def delete_model(
+    model_id: str,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    from synapse.api.invocation_service import get_invocation_service
+
+    service = get_invocation_service()
+    result = await _gated_model_invoke(
+        "delete",
+        {"model_id": model_id},
+        idempotency_key=idempotency_key,
+        approval_id=approval_id,
+        resource_scope=(str(service.workspace_root),),
+    )
+    return {**result, "protocol_version": PROTOCOL_VERSION}

@@ -56,4 +56,26 @@ def test_snapshot_deduplicates_identical_training_texts(tmp_path):
     assert snapshot.metadata["source_record_count"] == 4
     assert snapshot.metadata["verified_record_count"] == 1
     assert snapshot.metadata["duplicate_records_dropped"] == 3
+    assert len(snapshot.train_ids) == 1
+    assert snapshot.dev_ids == ()
+    assert snapshot.holdout_ids == ()
+    assert not set(snapshot.train_ids) & (set(snapshot.dev_ids) | set(snapshot.holdout_ids))
+    experiences.close()
+
+
+def test_snapshot_single_verified_record_is_not_repeated_in_holdout(tmp_path):
+    experiences = ExperienceStore(tmp_path / "experience.sqlite3")
+    experiences.append(_verified("task-single"))
+    snapshots = DatasetSnapshotStore(tmp_path / "datasets")
+    first = snapshots.create(experiences, seed=0)
+    second = snapshots.create(experiences, seed=0)
+    assert first.manifest_hash == second.manifest_hash
+    assert len(first.train_ids) == 1
+    assert first.dev_ids == ()
+    assert first.holdout_ids == ()
+    assert not set(first.train_ids) & (set(first.dev_ids) | set(first.holdout_ids))
+    assert first.metadata["verified_record_count"] == 1
+    assert first.metadata["source_record_count"] == 1
+    assert first.metadata["duplicate_records_dropped"] == 0
+    assert snapshots.load(first.snapshot_id).manifest_hash == first.manifest_hash
     experiences.close()

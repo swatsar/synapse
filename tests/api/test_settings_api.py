@@ -114,20 +114,38 @@ def test_list_env_vars(client):
 @pytest.mark.api
 @pytest.mark.tdd
 def test_set_env_var(client):
-    """Test setting an environment variable."""
+    """Test setting an allowed environment variable override."""
+    response = client.post("/api/v1/settings/env", json={
+        "key": "SYNAPSE_LOG_LEVEL",
+        "value": "DEBUG"
+    })
+    assert response.status_code == 200
+    data = response.json()
+    assert data["key"] == "SYNAPSE_LOG_LEVEL"
+    assert data["pending_restart"] is True
+
+
+@pytest.mark.api
+@pytest.mark.tdd
+def test_set_env_var_rejects_unknown_key(client):
+    """Unknown keys must not be persisted."""
     response = client.post("/api/v1/settings/env", json={
         "key": "TEST_VAR",
         "value": "test_value"
     })
-    assert response.status_code == 501
+    assert response.status_code == 400
 
 
 @pytest.mark.api
 @pytest.mark.tdd
 def test_delete_env_var(client):
-    """Test deleting an environment variable."""
-    response = client.delete("/api/v1/settings/env/TEST_VAR")
-    assert response.status_code == 501
+    """Test deleting an environment variable override."""
+    client.post("/api/v1/settings/env", json={
+        "key": "SYNAPSE_LOG_LEVEL", "value": "DEBUG",
+    })
+    response = client.delete("/api/v1/settings/env/SYNAPSE_LOG_LEVEL")
+    assert response.status_code == 200
+    assert response.json()["removed"] is True
 
 
 # === BACKUP/RESTORE ===

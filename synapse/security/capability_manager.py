@@ -63,6 +63,15 @@ class CapabilityManager:
         """Revoke a capability."""
         self._granted_capabilities.discard(capability)
         audit({"event": "capability_revoked", "capability": capability})
+
+    def granted_capabilities(self) -> tuple[str, ...]:
+        """Return a read-only snapshot of explicitly granted capabilities.
+
+        Callers must never mutate this to widen their own access; it exists so
+        the invocation pipeline can resolve a principal from server state
+        instead of trusting a request body.
+        """
+        return tuple(sorted(self._granted_capabilities))
     
     async def check_capability(self, context=None, required=None, capabilities=None):
         """Check if context has required capability."""
@@ -125,32 +134,38 @@ class CapabilityManager:
                 audit({"event": "capability_check", "required": required, "result": "denied", "reason": "expired"})
                 return False
 
-        # A non-empty capability list is a delegation restriction: the context
-        # may only use what it explicitly lists, even if the manager holds a
-        # broader grant. An empty/absent list means "no restriction", letting
-        # trusted bootstrap grants apply.
+        # Authorization is the intersection of two independent sources:
+        #
+        # 1. The manager's explicit grant is mandatory. A context capability
+        #    list is caller/delegation supplied (the orchestrator builds it
+        #    from an LLM plan), so it must never be able to mint a capability
+        #    the manager does not hold. This also keeps a revocation effective.
+        # 2. A non-empty context list is a delegation restriction on top of
+        #    the manager grant: the context may only use what it lists.
+        #
+        # An empty/absent context list means "no additional restriction", not
+        # "trust anything" — the manager grant above is still required.
+        if not self._has_capability(required):
+            audit({"event": "capability_check", "required": required, "result": "denied", "reason": "not_granted"})
+            return False
+
         context_caps = getattr(context, "capabilities", None)
         if context_caps is None and isinstance(context, dict):
             context_caps = context.get("capabilities", None)
 
         if context_caps:
             if "*" in context_caps:
-                audit({"event": "capability_check", "required": required, "result": "granted", "reason": "wildcard"})
+                audit({"event": "capability_check", "required": required, "result": "granted", "reason": "context_wildcard"})
                 return True
             for cap in context_caps:
                 if self._matches(cap, required):
-                    audit({"event": "capability_check", "required": required, "granted_by": cap, "result": "granted"})
+                    audit({"event": "capability_check", "required": required, "granted_by": cap, "result": "granted", "reason": "context_scope"})
                     return True
             audit({"event": "capability_check", "required": required, "result": "denied", "reason": "not_in_context"})
             return False
 
-        # No context restriction: fall back to explicitly granted capabilities.
-        if self._has_capability(required):
-            audit({"event": "capability_check", "required": required, "result": "granted", "reason": "manager_grant"})
-            return True
-
-        audit({"event": "capability_check", "required": required, "result": "denied", "reason": "not_granted"})
-        return False
+        audit({"event": "capability_check", "required": required, "result": "granted", "reason": "manager_grant"})
+        return True
     
     def _check_capabilities_list(self, capabilities: list[str]) -> SecurityCheckResult:
         """Check a list of capabilities."""

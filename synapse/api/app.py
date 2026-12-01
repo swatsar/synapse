@@ -8,10 +8,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import os
 import secrets
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -28,7 +29,11 @@ from synapse.api.middleware import (
     make_security_headers_middleware,
 )
 from synapse.api.workspace_store import WorkspaceStore, default_workspace_store, utc_now
+from synapse.config.settings import load_env, selected_opencode_model
 from synapse.core.exceptions import SynapseError, generic_error_handler, synapse_error_handler
+
+# Load a local .env once, without overriding explicit process configuration.
+load_env()
 
 PROTOCOL_VERSION = "1.0"
 WEB_ROOT = Path(__file__).resolve().parent.parent / "ui" / "web"
@@ -125,9 +130,16 @@ async def lifespan(application: FastAPI):
         autonomy_loop.start()
     jobs: set[asyncio.Task] = set()
     application.state.background_jobs = jobs
+    from synapse.api.agent_runs import ManagedAgentRuns
+
+    agent_runs = ManagedAgentRuns(application.state.workspace_store, container.experience_store, workspace)
+    application.state.managed_agent_runs = agent_runs
+    agent_runs.recover_expired()
     try:
         yield
     finally:
+        await agent_runs.close()
+        application.state.managed_agent_runs = None
         if autonomy_loop is not None:
             # Stop the maintenance cadence before closing the orchestrator so it
             # never touches a closed memory/growth store.
@@ -172,6 +184,8 @@ app.add_middleware(
 @app.middleware("http")
 async def api_key_auth(request: Request, call_next):
     """Require an API key for API operations; local HTML and health stay readable."""
+    if getattr(request.state, "synapse_local_access", False):
+        return await call_next(request)
     path = request.url.path
     if path == "/health" or not path.startswith(("/api/", "/task", "/checkpoint", "/rollback")):
         return await call_next(request)
@@ -190,7 +204,9 @@ async def api_key_auth(request: Request, call_next):
 app.add_exception_handler(SynapseError, synapse_error_handler)
 app.add_exception_handler(Exception, generic_error_handler)
 from synapse.api.routes import api_router
+from synapse.api.agent_runs import TASK_PREFIX, router as agent_runs_router
 app.include_router(api_router, prefix="/api/v1")
+app.include_router(agent_runs_router, prefix="/api/v1")
 if (WEB_ROOT / "static").exists():
     app.mount("/static", StaticFiles(directory=WEB_ROOT / "static"), name="static")
 
@@ -239,6 +255,31 @@ def _schedule(application: FastAPI, task_id: str) -> None:
     job.add_done_callback(jobs.discard)
 
 
+async def _keep_lease_alive(work_engine: Any, lease: Any, interval: float = 20.0) -> None:
+    """Renew a durable task lease until it is lost or the caller cancels.
+
+    The API checks out a task with a 60-second lease. Long model/tool steps can
+    exceed that, so without renewal the lease would expire while the task is
+    still running and could be reclaimed by another worker.
+    """
+    logger = logging.getLogger(__name__)
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            if not await work_engine.heartbeat(lease):
+                logger.warning(
+                    "Lost the lease for task %s; heartbeat stopped", lease.task_id
+                )
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "Lease heartbeat failed for task %s", lease.task_id
+            )
+            return
+
+
 async def _execute_task(application: FastAPI, task_id: str) -> dict[str, Any]:
     store = _store(application)
     task = store.get_task(task_id)
@@ -254,6 +295,7 @@ async def _execute_task(application: FastAPI, task_id: str) -> dict[str, Any]:
     durable_task = None
     lease = None
     durable_run = None
+    lease_task: asyncio.Task[None] | None = None
     try:
         if work_engine is not None:
             from synapse.work import Run, Task, WorkStatus
@@ -276,15 +318,73 @@ async def _execute_task(application: FastAPI, task_id: str) -> dict[str, Any]:
         store.add_event(task["session_id"], task_id, "task", {"status": "failed", "error": error})
         return record
 
+    async def _stop_lease_heartbeat() -> None:
+        """Stop renewal before the lease is released or the job ends.
+
+        Otherwise the next heartbeat finds a completed/released task and logs a
+        misleading "lost the lease" warning after a successful execution.
+        """
+        nonlocal lease_task
+        if lease_task is not None:
+            lease_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await lease_task
+            lease_task = None
+
+    async def _fail(exc: Exception) -> dict[str, Any]:
+        """Persist a truthful failure and release the durable lease."""
+        await _stop_lease_heartbeat()
+        if work_engine is not None and durable_run is not None:
+            from synapse.work import WorkStatus
+            try:
+                await work_engine.transition_run(durable_run.id, WorkStatus.FAILED)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception(
+                    "Failed to persist durable run failure", extra={"run_id": durable_run.id}
+                )
+            if lease is not None:
+                try:
+                    await work_engine.release(lease, WorkStatus.FAILED)
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).exception(
+                        "Failed to release durable task lease", extra={"task_id": task_id}
+                    )
+        record = store.update_task(
+            task_id, status="failed", success=False, error=str(exc),
+            completed_at=utc_now(), duration_ms=round((time.monotonic() - started) * 1000),
+        )
+        store.add_message(task["session_id"], "assistant", f"Не удалось выполнить задачу: {exc}", task_id)
+        store.add_event(task["session_id"], task_id, "task", {"status": "failed", "error": str(exc)})
+        return record
+
     store.update_task(task_id, status="running", started_at=utc_now())
     store.add_event(task["session_id"], task_id, "task", {"status": "running"})
+    if work_engine is not None and lease is not None:
+        # Renew from the moment execution starts, not only around the model
+        # call: routing and approval verification also consume the lease.
+        lease_task = asyncio.create_task(
+            _keep_lease_alive(work_engine, lease),
+            name=f"synapse-lease:{task_id}",
+        )
 
     # OmniRouter dynamic model and provider selection
     router = getattr(application.state, "omnirouter", None)
     if router is None:
         from synapse.llm.omnirouter import get_omnirouter
         router = get_omnirouter()
-    route_decision = await router.route_async(task["task"], task.get("payload"))
+    try:
+        payload = task.get("payload") or {}
+        selected_model = selected_opencode_model(payload)
+        if selected_model:
+            route_decision = await router.route_selected_opencode(task["task"], selected_model)
+        else:
+            route_decision = await router.route_async(task["task"], payload)
+    except Exception as exc:
+        # Routing failures (for example an explicit cloud model under local-only
+        # policy) must fail the task instead of leaving a background job broken.
+        return await _fail(exc)
     store.add_event(task["session_id"], task_id, "router", route_decision.to_dict())
 
     async def progress(step: str, data: dict[str, Any]) -> None:
@@ -295,43 +395,89 @@ async def _execute_task(application: FastAPI, task_id: str) -> dict[str, Any]:
         "payload": task["payload"],
         "_progress_callback": progress,
         "_route_decision": route_decision.to_dict(),
+        # Durable identities let a high-risk checkpoint name its task and run
+        # instead of becoming an orphaned state blob.
+        "_task_id": task_id,
+        "_run_id": durable_run.id if durable_run is not None else task_id,
     }
+    approved_plan = None
+    approved_plan_hash = None
     if task.get("approval_id"):
-        # This private field is added only after the persisted approval decision.
-        request["_approval_granted"] = True
-    try:
-        async def invoke_orchestrator(**params: Any) -> dict[str, Any]:
-            return await orchestrator.handle(params["request"])
+        # This private field is added only after the persisted approval
+        # decision is verified against the exact plan the human reviewed.
+        from synapse.core.plan_integrity import PlanIntegrityError, verify_plan_hash
 
-        if invocation is not None:
-            from synapse.api.invocation_service import InvocationContext
-            invocation_result = await invocation.invoke(
+        try:
+            approval = store.get_approval(task["approval_id"])
+            if approval is None or approval.get("status") != "approved":
+                raise RuntimeError(
+                    "Execution requires an approved, server-side approval record"
+                )
+            if approval.get("execution_task_id") not in (None, task_id):
+                raise RuntimeError("Approval was already consumed by another execution")
+            original = store.get_task(approval.get("task_id") or "")
+            original_plan = (
+                (original.get("result") or {}).get("plan") if original else None
+            )
+            try:
+                approved_plan_hash = verify_plan_hash(
+                    original_plan, approval.get("plan_hash")
+                )
+            except PlanIntegrityError as exc:
+                raise RuntimeError(
+                    f"Approved plan is not executable: {exc}"
+                ) from exc
+        except RuntimeError as exc:
+            # A rejected approval must terminate the task durably, not escape
+            # from the background job or leave it stuck in "running".
+            return await _fail(exc)
+        approved_plan = original_plan
+        request["_approval_granted"] = True
+        request["_approval_id"] = task["approval_id"]
+        request["_approved_plan"] = approved_plan
+        request["_approved_plan_hash"] = approved_plan_hash
+    try:
+        async def invoke_orchestrator(invocation_request: Any) -> dict[str, Any]:
+            return await orchestrator.handle(invocation_request.params["request"])
+
+        if invocation is None:
+            # There is no direct orchestrator fallback: without the gate, the
+            # task must fail truthfully rather than execute unmediated.
+            return await _fail(
+                RuntimeError(
+                    "Invocation service is unavailable; execution is blocked"
+                )
+            )
+        from synapse.core.invocation import InvocationRequest
+        from synapse.security.principal import operator_principal
+
+        principal = operator_principal(
+            invocation.capability_manager,
+            workspace_root=invocation.workspace_root,
+            principal_id="orchestrator/service",
+            role="service",
+            session_id=task["session_id"],
+        )
+        invocation_result = await invocation.invoke(
+            InvocationRequest(
+                principal=principal,
                 action_type="task",
                 action_name="orchestrator.handle",
-                handler=invoke_orchestrator,
-                context=InvocationContext(
-                    identity="api",
-                    session_id=task["session_id"],
-                    run_id=durable_run.id if durable_run else task_id,
-                    workspace_root=Path(getattr(container, "workspace_root", Path.cwd())),
-                    capabilities=["fs:read", "llm:route"],
-                    approval_granted=bool(task.get("approval_id")),
-                    is_network_request=True,
-                    auth_authenticated=True,
-                ),
-                required_capabilities=["fs:read"],
-                risk_level=1,
                 params={"request": request},
-            )
-            outcome = invocation_result.result or {"success": False, "error": invocation_result.error}
-            if isinstance(outcome.get("result"), dict):
-                outcome["result"]["invocation_receipt"] = invocation_result.receipt
-            else:
-                outcome["invocation_receipt"] = invocation_result.receipt
-            if not invocation_result.success and not outcome.get("error"):
-                outcome["error"] = invocation_result.error
+                task_id=task_id,
+                session_id=task["session_id"],
+                run_id=durable_run.id if durable_run else task_id,
+                trace_id=request.get("_trace_id"),
+            ),
+            handler=invoke_orchestrator,
+        )
+        outcome = invocation_result.result or {"success": False, "error": invocation_result.error}
+        if isinstance(outcome.get("result"), dict):
+            outcome["result"]["invocation_receipt"] = invocation_result.receipt
         else:
-            outcome = await orchestrator.handle(request)
+            outcome["invocation_receipt"] = invocation_result.receipt
+        if not invocation_result.success and not outcome.get("error"):
+            outcome["error"] = invocation_result.error
         status = outcome.get("status", "failed")
         if work_engine is not None and durable_run is not None:
             from synapse.work import WorkStatus
@@ -344,8 +490,22 @@ async def _execute_task(application: FastAPI, task_id: str) -> dict[str, Any]:
                 await work_engine.transition_run(durable_run.id, final_status)
                 if lease is not None:
                     await work_engine.release(lease, final_status)
+            await _stop_lease_heartbeat()
         status = outcome.get("status", "failed")
         result = outcome.get("result", outcome)
+        checkpoint_id = (
+            result.get("checkpoint_id") if isinstance(result, dict) else None
+        ) or outcome.get("checkpoint_id")
+        if work_engine is not None and checkpoint_id:
+            # The checkpoint itself is already durable; linking it to the task
+            # makes it discoverable from the ledger after a restart.
+            try:
+                await work_engine.attach_checkpoint(task_id, checkpoint_id)
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "Failed to attach checkpoint %s to task %s",
+                    checkpoint_id, task_id,
+                )
         # Independent verification is computed before persistence so the task
         # record and the training evidence agree on the same verdict.
         from synapse.experience import verify_task_outcome
@@ -451,30 +611,9 @@ async def _execute_task(application: FastAPI, task_id: str) -> dict[str, Any]:
         })
         return record
     except Exception as exc:
-        if work_engine is not None and durable_run is not None:
-            from synapse.work import WorkStatus
-            try:
-                await work_engine.transition_run(durable_run.id, WorkStatus.FAILED)
-            except Exception:
-                import logging
-                logging.getLogger(__name__).exception(
-                    "Failed to persist durable run failure", extra={"run_id": durable_run.id}
-                )
-            if lease is not None:
-                try:
-                    await work_engine.release(lease, WorkStatus.FAILED)
-                except Exception:
-                    import logging
-                    logging.getLogger(__name__).exception(
-                        "Failed to release durable task lease", extra={"task_id": task_id}
-                    )
-        record = store.update_task(
-            task_id, status="failed", success=False, error=str(exc),
-            completed_at=utc_now(), duration_ms=round((time.monotonic() - started) * 1000),
-        )
-        store.add_message(task["session_id"], "assistant", f"Не удалось выполнить задачу: {exc}", task_id)
-        store.add_event(task["session_id"], task_id, "task", {"status": "failed", "error": str(exc)})
-        return record
+        return await _fail(exc)
+    finally:
+        await _stop_lease_heartbeat()
 
 
 def result_message(task: dict[str, Any]) -> str:
@@ -497,13 +636,20 @@ def result_message(task: dict[str, Any]) -> str:
 async def _run_task(
     application: FastAPI, task: str, payload: dict[str, Any] | None,
     approval_id: str | None = None, session_id: str | None = None,
+    idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     """Synchronous compatibility endpoint; new UI submits through a session."""
     if session_id:
         _session(application, session_id)
     else:
         session_id = _store(application).create_session(task.strip()[:160])["id"]
-    record = _store(application).create_task(session_id, task, payload or {}, approval_id=approval_id)
+    if idempotency_key:
+        existing = _store(application).find_task_by_idempotency(session_id, idempotency_key)
+        if existing is not None:
+            if existing.get("task") != task or existing.get("payload") != (payload or {}):
+                raise HTTPException(status_code=409, detail="Idempotency-Key reused with different request")
+            return existing
+    record = _store(application).create_task(session_id, task, payload or {}, approval_id=approval_id, idempotency_key=idempotency_key)
     _store(application).add_message(session_id, "user", task, record["id"])
     return await _execute_task(application, record["id"])
 
@@ -520,9 +666,9 @@ async def favicon() -> Any:
 
 @app.get("/runtime-info")
 @app.get("/api/v1/runtime-info")
-async def runtime_info():
+async def runtime_info(request: Request):
     """Expose non-secret UI capability information for clear onboarding."""
-    configured = bool(os.getenv("SYNAPSE_API_KEY"))
+    configured = not getattr(request.state, "synapse_local_access", False) and bool(os.getenv("SYNAPSE_API_KEY"))
     return {
         "api_auth_required": configured,
         "api_auth_description": (
@@ -542,7 +688,33 @@ async def health_check(request: Request):
     return await container.health()
 
 
-@app.get("/api/v1/status")
+@app.get("/api/v1/ha/status")
+async def ha_status(request: Request):
+    container = getattr(request.app.state, "container", None)
+    health = await (container.health() if container is not None else {"status": "unknown"})
+    return {
+        "mode": "single_node",
+        "node_id": os.getenv("SYNAPSE_NODE_ID", "local-node"),
+        "region": os.getenv("SYNAPSE_REGION", "local"),
+        "health": health.get("status", "unknown"),
+        "failover": "manual",
+        "protocol_version": PROTOCOL_VERSION,
+    }
+
+
+@app.get("/api/v1/audit/export")
+async def audit_export(request: Request, limit: int = 1000):
+    limit = max(1, min(limit, 10000))
+    store = _store(request.app)
+    events = []
+    try:
+        for session in store.list_sessions():
+            sid = session.get("id") if isinstance(session, dict) else None
+            if sid:
+                events.extend(store.list_events(sid, 0))
+    except Exception:
+        events = []
+    return {"events": events[:limit], "count": len(events), "protocol_version": PROTOCOL_VERSION}
 async def get_status(request: Request):
     from synapse.runtime.container import get_runtime_container
     container = getattr(request.app.state, "container", None) or get_runtime_container()
@@ -573,7 +745,10 @@ async def create_task(data: TaskRequest, request: Request):
     task = data.task.strip()
     if not task:
         raise HTTPException(status_code=422, detail="Task must contain non-whitespace characters")
-    return await _run_task(request.app, task, data.payload, session_id=data.session_id)
+    idempotency_key = request.headers.get("Idempotency-Key")
+    if idempotency_key is not None and (not idempotency_key or len(idempotency_key) > 128):
+        raise HTTPException(status_code=400, detail="Invalid Idempotency-Key")
+    return await _run_task(request.app, task, data.payload, session_id=data.session_id, idempotency_key=idempotency_key)
 
 
 @app.get("/api/v1/tasks")
@@ -583,6 +758,9 @@ async def list_tasks(request: Request):
 
 @app.get("/api/v1/tasks/{task_id}")
 async def get_task(task_id: str, request: Request):
+    manager = getattr(request.app.state, "managed_agent_runs", None)
+    if manager is not None and task_id.startswith(TASK_PREFIX):
+        manager.recover_expired()
     task = _store(request.app).get_task(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -652,6 +830,8 @@ async def retry_task(task_id: str, request: Request):
     original = _store(request.app).get_task(task_id)
     if original is None:
         raise HTTPException(status_code=404, detail="Task not found")
+    if task_id.startswith(TASK_PREFIX):
+        raise HTTPException(status_code=409, detail="Submit the retry through the agent task route")
     if original.get("approval_id"):
         approval = _store(request.app).get_approval(original["approval_id"])
         if not approval or approval["status"] != "approved":
@@ -693,7 +873,7 @@ async def update_session(session_id: str, data: SessionUpdate, request: Request)
 
 @app.delete("/api/v1/sessions/{session_id}")
 async def archive_session(session_id: str, request: Request):
-    if any(t["status"] in {"queued", "running"}
+    if any(t["status"] in {"queued", "running", "cancelling"}
            for t in _store(request.app).list_tasks(session_id)):
         raise HTTPException(status_code=409, detail="Wait for active tasks to finish before archiving")
     if not _store(request.app).archive_session(session_id):
@@ -707,7 +887,16 @@ async def submit_session_task(session_id: str, data: TaskRequest, request: Reque
     if not task:
         raise HTTPException(status_code=422, detail="Task must contain non-whitespace characters")
     _session(request.app, session_id)
-    record = _store(request.app).create_task(session_id, task, data.payload or {})
+    idempotency_key = request.headers.get("Idempotency-Key")
+    if idempotency_key is not None and (not idempotency_key or len(idempotency_key) > 128):
+        raise HTTPException(status_code=400, detail="Invalid Idempotency-Key")
+    if idempotency_key:
+        existing = _store(request.app).find_task_by_idempotency(session_id, idempotency_key)
+        if existing is not None:
+            if existing.get("task") != task or existing.get("payload") != (data.payload or {}):
+                raise HTTPException(status_code=409, detail="Idempotency-Key reused with different request")
+            return existing
+    record = _store(request.app).create_task(session_id, task, data.payload or {}, idempotency_key=idempotency_key)
     _store(request.app).add_message(session_id, "user", task, record["id"])
     _schedule(request.app, record["id"])
     return record
@@ -716,6 +905,9 @@ async def submit_session_task(session_id: str, data: TaskRequest, request: Reque
 @app.get("/api/v1/sessions/{session_id}/events")
 async def get_session_events(session_id: str, request: Request, after: int = 0):
     _session(request.app, session_id)
+    manager = getattr(request.app.state, "managed_agent_runs", None)
+    if manager is not None:
+        manager.recover_expired()
     return {"events": _store(request.app).list_events(session_id, max(after, 0)),
             "protocol_version": PROTOCOL_VERSION}
 
@@ -795,6 +987,15 @@ async def _decide_approval(approval_id: str, request: Request, approved: bool) -
         original = _store(request.app).get_task(approval["task_id"])
         if original is None:
             raise HTTPException(status_code=409, detail="Associated task no longer exists")
+        # The decision must be bound to the exact plan the human reviewed.
+        # Reject a changed plan before claiming the one-time approval.
+        from synapse.core.plan_integrity import PlanIntegrityError, verify_plan_hash
+
+        original_plan = (original.get("result") or {}).get("plan")
+        try:
+            verify_plan_hash(original_plan, approval.get("plan_hash"))
+        except PlanIntegrityError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         # Claim the decision before execution: concurrent requests must not run
         # a privileged action twice.
         if not _store(request.app).decide_approval(approval_id, "approved"):
@@ -841,9 +1042,10 @@ async def add_log(log: dict[str, Any], request: Request):
 async def websocket_endpoint(websocket: WebSocket):
     expected_token = os.getenv("SYNAPSE_API_KEY")
     token = websocket.query_params.get("token")
-    if not expected_token or not token or not secrets.compare_digest(token, expected_token):
-        await websocket.close(code=1008, reason="Unauthorized")
-        return
+    if not getattr(websocket.state, "synapse_local_access", False):
+        if not expected_token or not token or not secrets.compare_digest(token, expected_token):
+            await websocket.close(code=1008, reason="Unauthorized")
+            return
     await websocket.accept()
     try:
         while True:
@@ -858,6 +1060,22 @@ async def websocket_endpoint(websocket: WebSocket):
                                        "protocol_version": PROTOCOL_VERSION})
     except WebSocketDisconnect:
         return
+
+
+@app.post("/api/v1/checkpoints/{checkpoint_id}/restore")
+async def restore_checkpoint(checkpoint_id: str, request: Request):
+    manager = getattr(request.app.state, "checkpoint_manager", None)
+    if manager is None:
+        raise HTTPException(status_code=503, detail="No checkpoint manager configured")
+    try:
+        parsed = uuid.UUID(checkpoint_id)
+    except (ValueError, AttributeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid checkpoint id") from exc
+    restored = await _maybe_await(manager.restore(parsed))
+    if restored is None:
+        raise HTTPException(status_code=404, detail="Checkpoint not found or not restorable")
+    return {"status": "restored", "checkpoint_id": checkpoint_id,
+            "state": restored, "protocol_version": PROTOCOL_VERSION}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -897,8 +1115,18 @@ async def html_page(page_name: str):
     return _render_page(page_name)
 
 
-def create_app(orchestrator=None, checkpoint_manager=None, rollback_manager=None):
+def create_app(
+    orchestrator=None,
+    checkpoint_manager=None,
+    rollback_manager=None,
+    operator_capabilities: list[str] | tuple[str, ...] | None = None,
+):
     """Create an isolated API instance for tests and embedded use."""
+    from synapse.api.invocation_service import InvocationService
+    from synapse.core.invocation import ActionManifest, InvocationRequest
+    from synapse.security.capability_manager import CapabilityManager
+    from synapse.security.principal import operator_principal
+
     application = FastAPI(title="Synapse API", version="3.4.1")
     application.state.orchestrator = orchestrator
     application.state.checkpoint_manager = checkpoint_manager
@@ -906,6 +1134,32 @@ def create_app(orchestrator=None, checkpoint_manager=None, rollback_manager=None
     application.state.tasks = []
     application.state.approvals = []
     application.state.logs = []
+
+    # The legacy /task route goes through the same gate as the modern one.
+    # Capabilities are explicit grants; an empty list means deny, not default.
+    legacy_manager = CapabilityManager()
+    for capability in (
+        ("fs:read", "llm:route")
+        if operator_capabilities is None
+        else operator_capabilities
+    ):
+        legacy_manager.grant(capability)
+    legacy_service = InvocationService(
+        capability_manager=legacy_manager,
+        workspace_root=Path.cwd(),
+        checkpoint_manager=checkpoint_manager,
+    )
+    legacy_service.register(
+        ActionManifest(
+            action_type="task",
+            action_name="orchestrator.handle",
+            required_capabilities=("fs:read", "llm:route"),
+            risk_level=1,
+            requires_approval=False,
+        ),
+        lambda request: orchestrator.handle(request.params["request"]),
+    )
+    application.state.invocation_service = legacy_service
 
     @application.get("/health")
     async def health():
@@ -919,9 +1173,34 @@ def create_app(orchestrator=None, checkpoint_manager=None, rollback_manager=None
     async def execute_task(data: TaskRequest):
         if orchestrator is None:
             raise HTTPException(status_code=503, detail="No orchestrator configured")
-        outcome = await orchestrator.handle({"task": data.task, "payload": data.payload or {}})
-        return {"status": outcome.get("status", "failed"), "success": bool(outcome.get("success", False)),
-                "error": outcome.get("error"), "result": outcome.get("result", outcome),
+        principal = operator_principal(
+            legacy_manager,
+            workspace_root=Path.cwd(),
+            principal_id="legacy-api",
+        )
+        result = await legacy_service.invoke(
+            InvocationRequest(
+                principal=principal,
+                action_type="task",
+                action_name="orchestrator.handle",
+                params={"request": {"task": data.task, "payload": data.payload or {}}},
+            )
+        )
+        if not result.success:
+            raise HTTPException(
+                status_code=403 if result.status.value in {"denied", "approval_required"} else 400,
+                detail={
+                    "status": result.status.value,
+                    "error": result.error,
+                    "invocation_id": result.invocation_id,
+                },
+            )
+        outcome = result.result or {}
+        return {"status": outcome.get("status", "completed"),
+                "success": True,
+                "error": outcome.get("error"),
+                "result": outcome.get("result", outcome),
+                "invocation_receipt": result.receipt,
                 "protocol_version": PROTOCOL_VERSION}
 
     @application.get("/agents")
@@ -932,8 +1211,13 @@ def create_app(orchestrator=None, checkpoint_manager=None, rollback_manager=None
     async def create_checkpoint(data: dict[str, Any]):
         if checkpoint_manager is None:
             raise HTTPException(status_code=503, detail="No checkpoint manager configured")
+        # `CheckpointManager.create_checkpoint(state, agent_id, session_id)`
+        # requires the state argument. The route used to omit it, so the real
+        # manager raised TypeError while a MagicMock hid the defect.
         checkpoint = await _maybe_await(checkpoint_manager.create_checkpoint(
-            agent_id=data.get("agent_id", "default"), session_id=data.get("session_id", "default"),
+            state=data.get("state", {}),
+            agent_id=data.get("agent_id", "default"),
+            session_id=data.get("session_id", "default"),
         ))
         return {"checkpoint_id": checkpoint.id if hasattr(checkpoint, "id") else str(checkpoint),
                 "protocol_version": PROTOCOL_VERSION}

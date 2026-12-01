@@ -154,6 +154,86 @@ def test_adapter_status_reports_selection_and_real_load(tmp_path):
     assert loaded["adapter_path"] == str(adapter.resolve())
 
 
+def test_adapter_status_prefers_the_loaded_provider_over_fresh_discovery(tmp_path):
+    """The cached provider is the source of truth for applied inference.
+
+    A newer promoted adapter can appear while the old one is still in memory.
+    Status must report the adapter that is actually applied and expose the
+    pending reload instead of claiming the new one is already active.
+    """
+    import os
+    import time
+
+    from synapse.llm.local_model import adapter_status
+
+    model = _make_model(tmp_path)
+    applied = _make_adapter(model, "loop_01")
+    provider = get_local_provider(model)
+    provider._adapter_applied = True
+
+    newer = _make_adapter(model, "loop_02")
+    time.sleep(0.01)
+    os.utime(newer, None)
+
+    status = adapter_status(model)
+    assert status["loaded"] is True
+    assert status["applied"] is True
+    assert status["adapter_path"] == str(applied.resolve())
+    assert status["selected"] is True
+    assert status["selected_adapter_path"] == str(newer.resolve())
+    assert status["pending_reload"] is True
+
+
+def test_adapter_status_keeps_applied_path_after_adapter_files_disappear(tmp_path):
+    """applied=True must never be paired with adapter_path=None."""
+    import shutil
+
+    from synapse.llm.local_model import adapter_status
+
+    model = _make_model(tmp_path)
+    adapter = _make_adapter(model, "loop_01")
+    provider = get_local_provider(model)
+    provider._adapter_applied = True
+
+    shutil.rmtree(adapter)
+
+    status = adapter_status(model)
+    assert status["applied"] is True
+    assert status["adapter_path"] == str(adapter.resolve())
+    assert status["selected"] is False
+    assert status["selected_adapter_path"] is None
+    assert status["pending_reload"] is False
+
+
+def test_load_required_adapter_rejects_base_fallback(tmp_path):
+    """Evaluation must fail loudly instead of silently scoring the base model."""
+    from synapse.llm.local_model import LocalModelUnavailable
+
+    model = _make_model(tmp_path)
+    adapter = _make_adapter(model, "loop_01")
+    provider = local_model.LocalTransformersProvider(model, adapter_path=adapter)
+    provider._model = object()
+    provider._tokenizer = object()
+    provider._adapter_error = "RuntimeError: broken adapter"
+
+    with pytest.raises(LocalModelUnavailable, match="broken adapter"):
+        provider.load_required_adapter()
+
+    provider._adapter_applied = True
+    provider._adapter_error = None
+    tokenizer, loaded = provider.load_required_adapter()
+    assert tokenizer is provider._tokenizer
+    assert loaded is provider._model
+
+
+def test_load_required_adapter_needs_a_selected_adapter(tmp_path):
+    from synapse.llm.local_model import LocalModelUnavailable
+
+    provider = local_model.LocalTransformersProvider(_make_model(tmp_path))
+    with pytest.raises(LocalModelUnavailable, match="requires an adapter"):
+        provider.load_required_adapter()
+
+
 def test_local_response_propagates_adapter_metadata(monkeypatch, tmp_path):
     """The executor must tell the user whether the trained adapter was used."""
     import asyncio

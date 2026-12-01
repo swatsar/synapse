@@ -24,8 +24,18 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from synapse.config.settings import local_only_enabled, selected_opencode_model
+
 PROTOCOL_VERSION: str = "1.0"
 logger = logging.getLogger("synapse.llm.omnirouter")
+
+# Providers that never leave the machine. ``opencode`` is deliberately absent:
+# its free models are served remotely even though the CLI itself is local.
+LOCAL_PROVIDERS: frozenset[str] = frozenset({"ollama", "local_transformers"})
+
+
+class LocalOnlyViolation(ValueError):
+    """Raised when a request tries to use a non-local provider in local-only mode."""
 
 
 class ModelTier(str, Enum):
@@ -305,6 +315,11 @@ class OmniRouter:
 
     PROTOCOL_VERSION: str = PROTOCOL_VERSION
 
+    # How long a failed local-runtime probe is trusted before probing again.
+    # Agent prompts share the router, so without this cache every planner and
+    # critic call would repeat the same connection attempt.
+    LOCAL_PROBE_TTL_SECONDS: float = 10.0
+
     # Regex heuristic patterns for domain detection
     _PATTERNS = {
         TaskDomain.LOCAL_PRIVACY: re.compile(
@@ -347,6 +362,7 @@ class OmniRouter:
         self.catalog = catalog or dict(DEFAULT_MODEL_CATALOG)
         self.default_model = default_model if default_model in self.catalog else "claude-sonnet-5-5"
         self.provider_registry = provider_registry
+        self.transport_manager: Any | None = None
         self.request_timeout = request_timeout
         self._availability: dict[str, bool] = {}
         self._profiles: dict[str, Any] = {}
@@ -354,6 +370,7 @@ class OmniRouter:
         self._local_model_providers: dict[str, Any] = {}
         self._circuit_breakers: dict[str, Any] = {}
         self._last_refresh_at: float = 0.0
+        self._last_local_probe_at: float = 0.0
         self._opencode_models: list[str] = []
         self._quota_blocked: bool = False
         self._stats = {
@@ -437,6 +454,28 @@ class OmniRouter:
             logger.info("Ollama is unavailable: %s", exc)
             return []
 
+    async def _ensure_local_availability(
+        self, candidates: list[dict[str, str]],
+    ) -> None:
+        """Probe Ollama once so unavailable local agents fail fast.
+
+        Agent prompts call :meth:`execute` with ``refresh=False`` to stay off
+        the full discovery path. Without a short readiness probe the executor
+        would try every Ollama fallback and spend tens of seconds on client
+        retries before the planner can degrade to heuristics. The probe result
+        is cached for :attr:`LOCAL_PROBE_TTL_SECONDS` so planner and critic
+        calls in one cycle do not repeat it.
+        """
+        if "ollama" not in {candidate.get("provider") for candidate in candidates}:
+            return
+        if self._availability.get("ollama"):
+            return
+        now = time.monotonic()
+        if now - self._last_local_probe_at < self.LOCAL_PROBE_TTL_SECONDS:
+            return
+        self._last_local_probe_at = now
+        await self._probe_ollama(timeout=1.0)
+
     async def refresh_providers(self) -> None:
         """Refresh local and registry-backed readiness and discovered models."""
         await self._probe_ollama()
@@ -498,6 +537,10 @@ class OmniRouter:
             opencode_models = detect_models()
             quota_blocked = is_opencode_quota_exhausted()
             self._opencode_models = [model.model_id for model in opencode_models]
+            if opencode_models:
+                for model_id in list(self.catalog):
+                    if self.catalog[model_id].provider == "opencode" and model_id not in self._opencode_models:
+                        del self.catalog[model_id]
             self._quota_blocked = quota_blocked
             self._availability["opencode"] = bool(opencode_models) and not quota_blocked
             for model in opencode_models:
@@ -532,6 +575,16 @@ class OmniRouter:
         if time.monotonic() - self._last_refresh_at >= max(1.0, ttl_seconds):
             await self.refresh_providers()
 
+    async def route_selected_opencode(self, task_description: str, model: str) -> RouteDecision:
+        """Describe the explicit chat route without opening a general cloud fallback."""
+        if not selected_opencode_model({"model": model}):
+            raise LocalOnlyViolation("User-selected OpenCode is not enabled")
+        await self.ensure_fresh()
+        descriptor = self.catalog.get(model)
+        if descriptor is None or descriptor.provider != "opencode":
+            raise ValueError(f"The selected OpenCode model is absent from the catalog: {model}")
+        return self.route(task_description, {"model": model}, _selected_opencode=True)
+
     async def route_async(self, task_description: str,
                           requirements: Optional[dict[str, Any]] = None) -> RouteDecision:
         # Routing is on the hot path of every task. Re-probing every configured
@@ -540,7 +593,12 @@ class OmniRouter:
         await self.ensure_fresh()
         requirements = requirements or {}
         explicit_model = requirements.get("model")
-        local_only = bool(requirements.get("local_only") or requirements.get("privacy"))
+        local_only = bool(
+            requirements.get("local_only") or requirements.get("privacy")
+            or local_only_enabled()
+        )
+        if local_only:
+            requirements = {**requirements, "local_only": True}
         if explicit_model:
             manifest = None
             try:
@@ -637,8 +695,10 @@ class OmniRouter:
         """Analyze task description and explicit requirements to classify primary domain."""
         reqs = requirements or {}
 
-        # 1. Explicit requirements override
-        if reqs.get("local_only") or reqs.get("privacy") or os.environ.get("SYNAPSE_FORCE_LOCAL") == "1":
+        # 1. Explicit requirements override. The environment policy is checked
+        # here too so a direct detect_domain() call cannot classify a task as
+        # cloud-eligible while local-only mode is active.
+        if reqs.get("local_only") or reqs.get("privacy") or local_only_enabled():
             return TaskDomain.LOCAL_PRIVACY
         if reqs.get("computer_use") or reqs.get("requires_browser"):
             return TaskDomain.COMPUTER_USE
@@ -680,9 +740,16 @@ class OmniRouter:
         self,
         task_description: str,
         requirements: Optional[dict[str, Any]] = None,
+        *,
+        _selected_opencode: bool = False,
     ) -> RouteDecision:
         """Compute the optimal provider and model routing decision with rationale and fallbacks."""
         reqs = requirements or {}
+        local_only = bool(
+            reqs.get("local_only") or reqs.get("privacy") or local_only_enabled()
+        )
+        if local_only:
+            reqs = {**reqs, "local_only": True}
         domain = self.detect_domain(task_description, reqs)
         self._stats["routed_total"] += 1
         self._stats["routes_by_domain"][domain.value] = (
@@ -693,9 +760,15 @@ class OmniRouter:
         explicit_model = reqs.get("model")
         if explicit_model and explicit_model in self.catalog:
             desc = self.catalog[explicit_model]
+            allowed = desc.is_local and desc.provider in LOCAL_PROVIDERS
+            if local_only and not (allowed or (_selected_opencode and desc.provider == "opencode")):
+                raise LocalOnlyViolation(
+                    f"Model '{explicit_model}' is not local; local-only mode "
+                    "forbids cloud providers"
+                )
             fallback_chain = (
                 self._local_fallbacks()
-                if desc.provider == "opencode"
+                if desc.provider in {"opencode", "local_transformers"}
                 else [{"provider": "ollama", "model": "llama3.2"}]
             )
             decision = RouteDecision(
@@ -706,7 +779,7 @@ class OmniRouter:
                 detected_domain=domain,
                 reason=f"Explicitly requested model '{explicit_model}'.",
                 confidence=1.0,
-                fallback_chain=fallback_chain,
+                fallback_chain=[] if _selected_opencode else fallback_chain,
                 provider_available=self.is_provider_available(desc.provider),
                 context_window=desc.context_window,
                 capabilities=desc.capabilities,
@@ -716,6 +789,11 @@ class OmniRouter:
 
         # Explicit provider override
         explicit_provider = reqs.get("provider")
+        if explicit_provider and local_only and str(explicit_provider).lower() not in LOCAL_PROVIDERS:
+            raise LocalOnlyViolation(
+                f"Provider '{explicit_provider}' is not local; local-only mode "
+                "forbids cloud providers"
+            )
         if explicit_provider == "ollama" or domain == TaskDomain.LOCAL_PRIVACY:
             chosen = "codellama" if domain == TaskDomain.CODING else "llama3.2"
             desc = self.catalog.get(chosen, self.catalog["llama3"])
@@ -919,20 +997,55 @@ class OmniRouter:
         task_description: str,
         prompt: Optional[str] = None,
         requirements: Optional[dict[str, Any]] = None,
+        refresh: bool = True,
+        tenant_context: Any | None = None,
         **kwargs,
     ) -> dict[str, Any]:
         """Route the task and invoke LiteLLM provider with automatic multi-tier fallback."""
         start_time = time.monotonic()
-        decision = await self.route_async(task_description, requirements)
-        effective_prompt = prompt or task_description
-        self._stats["execution_calls"] += 1
-        attempts: list[dict[str, Any]] = []
         requirements = requirements or {}
+        local_only = bool(
+            requirements.get("local_only")
+            or requirements.get("privacy")
+            or local_only_enabled()
+            or (tenant_context is not None and getattr(tenant_context, "local_only", False))
+        )
+        if local_only:
+            # Normalise so the decision, fallback chain and reporting all agree.
+            requirements = {**requirements, "local_only": True}
+
+        effective_prompt = prompt or task_description
+        attempts: list[dict[str, Any]] = []
 
         # External coding-agent CLIs (codex / claude_code) are real providers:
         # an explicit requirements.provider routes the whole task through the
-        # installed CLI with the operator's own CLI authentication.
+        # installed CLI with the operator's own CLI authentication. They are
+        # refused before routing under local-only policy.
         explicit_provider = str(requirements.get("provider", "")).lower().replace("-", "_")
+        if local_only and explicit_provider in {"codex", "claude_code"}:
+            self._stats["execution_failures"] += 1
+            self._stats["execution_calls"] += 1
+            return {
+                "success": False,
+                "error": (
+                    "External agent CLI providers are disabled in local-only mode"
+                ),
+                "content": "",
+                "model_used": None,
+                "provider_used": None,
+                "route_decision": None,
+                "usage": {},
+                "total_duration_seconds": round(time.monotonic() - start_time, 3),
+                "attempts": [],
+                "protocol_version": PROTOCOL_VERSION,
+            }
+
+        if refresh:
+            decision = await self.route_async(task_description, requirements)
+        else:
+            decision = self.route(task_description, requirements)
+        self._stats["execution_calls"] += 1
+
         if explicit_provider in {"codex", "claude_code"}:
             return await self._execute_via_cli_agent(
                 explicit_provider, effective_prompt, requirements, decision, start_time,
@@ -940,6 +1053,19 @@ class OmniRouter:
 
         candidates = [{"provider": decision.provider, "model": decision.model}]
         candidates.extend(decision.fallback_chain)
+        if tenant_context is not None and getattr(tenant_context, "allowed_provider_ids", ()):
+            candidates = [
+                candidate
+                for candidate in candidates
+                if tenant_context.allows_provider(candidate["provider"])
+            ]
+        if local_only:
+            candidates = [
+                candidate for candidate in candidates
+                if self._is_local_candidate(candidate["provider"], candidate["model"])
+            ]
+            # Agent calls skip full discovery, so confirm local readiness here.
+            await self._ensure_local_availability(candidates)
         # Prioritize ready/available candidates; fall back to all eligible candidates
         ready_candidates = [
             c for c in candidates
@@ -947,6 +1073,11 @@ class OmniRouter:
         ]
         if ready_candidates:
             candidates = ready_candidates
+        elif local_only:
+            # No local runtime or model is actually ready. Trying the remaining
+            # candidates would only add connection-retry latency before the
+            # same failure; let the caller degrade to heuristics immediately.
+            candidates = []
         else:
             candidates = [
                 c for c in candidates
@@ -971,6 +1102,9 @@ class OmniRouter:
                 continue
 
             candidate_start = time.monotonic()
+            from synapse.llm.providers import activity as provider_activity
+
+            activity_token = provider_activity.enter(cand_provider)
             try:
                 if cand_provider == "local_transformers":
                     from synapse.models import get_model_registry
@@ -999,13 +1133,36 @@ class OmniRouter:
                     model, api_base, api_key = await self._execution_config(
                         cand_provider, cand_model,
                     )
-                    provider_instance = LiteLLMProvider(
-                        name=cand_provider, model=model, api_base=api_base, api_key=api_key,
-                    )
-                    response = await asyncio.wait_for(
-                        provider_instance.generate(effective_prompt, **kwargs),
-                        timeout=self.request_timeout,
-                    )
+                    transport_key = None
+                    if self.transport_manager is not None and tenant_context is not None:
+                        from synapse.llm.transports import TransportIdentity
+
+                        identity = TransportIdentity(
+                            tenant_id=tenant_context.tenant_id,
+                            provider_id=cand_provider,
+                            endpoint=api_base or "default",
+                            credential_ref=tenant_context.credential_ref,
+                            credential_revision=tenant_context.credential_revision,
+                        )
+                        transport_key, provider_instance = await self.transport_manager.acquire(
+                            identity,
+                            lambda: LiteLLMProvider(
+                                name=cand_provider, model=model,
+                                api_base=api_base, api_key=api_key,
+                            ),
+                        )
+                    else:
+                        provider_instance = LiteLLMProvider(
+                            name=cand_provider, model=model, api_base=api_base, api_key=api_key,
+                        )
+                    try:
+                        response = await asyncio.wait_for(
+                            provider_instance.generate(effective_prompt, **kwargs),
+                            timeout=self.request_timeout,
+                        )
+                    finally:
+                        if transport_key is not None:
+                            self.transport_manager.release(transport_key, provider_instance)
                 cb.record_success()
                 duration = round(time.monotonic() - candidate_start, 3)
                 payload = {
@@ -1030,22 +1187,17 @@ class OmniRouter:
                         (str(item.get("error")) for item in reversed(attempts) if item.get("error")),
                         "",
                     )
-                    if not reason:
+                    if requested.lower().startswith("opencode/"):
                         try:
                             from synapse.integrations.opencode_bridge import quota_status
-                            quota = quota_status()
-                            if quota.get("exhausted"):
+                            quota = quota_status(requested)
+                            payload["quota_exhausted"] = quota["exhausted"]
+                            if quota["exhausted"] and not reason:
                                 reason = quota.get("message") or "OpenCode free usage limit is exhausted"
                         except Exception:
                             pass
                     if reason:
                         payload["fallback_reason"] = reason[:500]
-                    if requested.lower().startswith("opencode/"):
-                        try:
-                            from synapse.integrations.opencode_bridge import is_opencode_quota_exhausted
-                            payload["quota_exhausted"] = is_opencode_quota_exhausted()
-                        except Exception:
-                            pass
                 return payload
             except Exception as exc:
                 cb.record_failure(exc)
@@ -1056,10 +1208,18 @@ class OmniRouter:
                                cand_provider, cand_model, error)
                 attempts.append({"provider": cand_provider, "model": cand_model,
                                  "error": error[:500], "duration": duration})
+            finally:
+                provider_activity.exit(activity_token)
 
         self._stats["execution_failures"] += 1
-        reason = ("No provider satisfies the requested constraints or is available."
-                  if not candidates else "All available model candidates failed.")
+        if local_only and not candidates:
+            reason = (
+                "Local-only mode is enabled and no local model provider is "
+                "available; cloud providers and remote fallbacks are forbidden."
+            )
+        else:
+            reason = ("No provider satisfies the requested constraints or is available."
+                      if not candidates else "All available model candidates failed.")
         return {
             "success": False, "error": reason,
             "content": "",
@@ -1134,6 +1294,13 @@ class OmniRouter:
             "attempts": [], "protocol_version": PROTOCOL_VERSION,
         }
 
+    def _is_local_candidate(self, provider: str, model: str) -> bool:
+        """Return whether a provider/model pair may run under local-only policy."""
+        if provider not in LOCAL_PROVIDERS:
+            return False
+        descriptor = self.catalog.get(model)
+        return descriptor is None or descriptor.is_local
+
     def _local_fallbacks(self) -> list[dict[str, str]]:
         """Downloaded checkpoints first, then Ollama as a last resort."""
         chain: list[dict[str, str]] = []
@@ -1174,20 +1341,17 @@ class OmniRouter:
                 )
             except Exception:
                 return False
-        if check_availability and provider == "ollama" and self._ollama_models and not any(
-            model == name or model == name.split(":", 1)[0] for name in self._ollama_models
-        ):
-            return False
+        if check_availability and provider == "ollama":
+            if not self._availability.get("ollama"):
+                return False
+            if self._ollama_models and not any(
+                model == name or model == name.split(":", 1)[0]
+                for name in self._ollama_models
+            ):
+                return False
         if check_availability and provider == "opencode":
-            # Quota exhaustion is account-wide: do not present the provider as
-            # ready, so the router moves straight to the local fallback.
-            try:
-                from synapse.integrations.opencode_bridge import is_opencode_quota_exhausted
-                if is_opencode_quota_exhausted():
-                    return False
-            except Exception:
-                pass
-            return self.is_provider_available("opencode")
+            available, _ = self._model_availability(descriptor)
+            return available
         return True
 
     async def _execution_config(self, provider: str, model: str) -> tuple[str, str | None, str | None]:
@@ -1246,6 +1410,10 @@ class OmniRouter:
                 return False, "model_not_installed"
             return True, None
         if provider == "opencode":
+            from synapse.integrations.opencode_bridge import quota_status
+
+            if quota_status(model.id)["exhausted"]:
+                return False, "quota_exhausted"
             if self.is_provider_available("opencode"):
                 return True, None
             return False, "quota_exhausted" if self._quota_blocked else "provider_unavailable"
@@ -1320,5 +1488,7 @@ def get_omnirouter() -> OmniRouter:
     """Get or create singleton OmniRouter instance."""
     global _default_omnirouter
     if _default_omnirouter is None:
-        _default_omnirouter = OmniRouter()
+        from synapse.config.settings import configured_default_model
+
+        _default_omnirouter = OmniRouter(default_model=configured_default_model())
     return _default_omnirouter

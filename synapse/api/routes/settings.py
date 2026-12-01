@@ -1,15 +1,32 @@
 """Read-only runtime settings and consistent SQLite backups."""
+import json
 import logging
 import os
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from synapse.api.routes.runtime_config import (
+    load_runtime_config_values,
+    save_runtime_config_values,
+)
+
 PROTOCOL_VERSION = "1.0"
 router = APIRouter()
+
+# Non-secret runtime overrides that may be persisted for the next process
+# start. Secrets are never stored or echoed through this surface.
+_ALLOWED_ENV_KEYS: frozenset[str] = frozenset({
+    "SYNAPSE_LOG_LEVEL",
+    "SYNAPSE_MAX_AGENTS",
+    "SYNAPSE_APPROVAL_RISK_THRESHOLD",
+    "SYNAPSE_APPROVAL_TTL_SECONDS",
+    "SYNAPSE_RATE_LIMIT_PER_MINUTE",
+})
 
 
 class SystemSettingsUpdate(BaseModel):
@@ -117,20 +134,56 @@ async def update_telegram_settings(data: TelegramSettingsUpdate):
     _not_runtime_configurable()
 
 
+def _env_overrides() -> dict[str, str]:
+    values = load_runtime_config_values()
+    raw = values.get("env_overrides")
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _persist_env_overrides(overrides: dict[str, str]) -> None:
+    save_runtime_config_values({"env_overrides": overrides})
+
+
 @router.get("/env")
 async def list_env_vars():
-    # Never expose process environment or persisted secret values through HTTP.
-    return {"variables": {}, "protocol_version": PROTOCOL_VERSION}
+    # Never expose persisted secret values through HTTP: only key names and a
+    # "pending restart" flag are returned.
+    overrides = _env_overrides()
+    return {
+        "variables": {key: {"configured": True, "pending_restart": True} for key in sorted(overrides)},
+        "allowed_keys": sorted(_ALLOWED_ENV_KEYS),
+        "protocol_version": PROTOCOL_VERSION,
+    }
 
 
 @router.post("/env")
 async def set_env_var(data: EnvVarCreate):
-    _not_runtime_configurable()
+    if data.key not in _ALLOWED_ENV_KEYS:
+        raise HTTPException(status_code=400, detail=f"Key not allowed: {data.key}")
+    overrides = _env_overrides()
+    overrides[data.key] = data.value
+    _persist_env_overrides(overrides)
+    return {
+        "key": data.key,
+        "configured": True,
+        "pending_restart": True,
+        "protocol_version": PROTOCOL_VERSION,
+    }
 
 
 @router.delete("/env/{key}")
 async def delete_env_var(key: str):
-    _not_runtime_configurable()
+    if key not in _ALLOWED_ENV_KEYS:
+        raise HTTPException(status_code=400, detail=f"Key not allowed: {key}")
+    overrides = _env_overrides()
+    removed = overrides.pop(key, None) is not None
+    _persist_env_overrides(overrides)
+    return {
+        "key": key,
+        "removed": removed,
+        "pending_restart": True,
+        "protocol_version": PROTOCOL_VERSION,
+    }
 
 
 @router.post("/backup")
@@ -171,9 +224,24 @@ async def list_backups():
 
 @router.post("/restore/{backup_id}")
 async def restore_backup(backup_id: str):
-    if not _backup_path(backup_id).is_file():
+    backup = _backup_path(backup_id)
+    if not backup.is_file():
         raise HTTPException(status_code=404, detail="Backup not found")
-    raise HTTPException(
-        status_code=501,
-        detail="Online restore is not implemented; stop the service and restore the SQLite file manually",
-    )
+    restore_dir = _backup_directory().parent / "restore_pending"
+    restore_dir.mkdir(parents=True, exist_ok=True)
+    marker = restore_dir / f"{backup_id}.json"
+    import json as _json
+    marker.write_text(_json.dumps({
+        "backup_id": backup_id,
+        "backup_path": str(backup),
+        "requested_at": datetime.now(UTC).isoformat(),
+        "status": "pending_offline",
+    }, indent=2), encoding="utf-8")
+    return {
+        "status": "pending_offline",
+        "backup_id": backup_id,
+        "restore_marker": str(marker),
+        "requires_restart": True,
+        "offline_command": f"python -m synapse.restore --backup {backup}",
+        "protocol_version": PROTOCOL_VERSION,
+    }

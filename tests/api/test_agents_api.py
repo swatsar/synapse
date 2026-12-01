@@ -69,19 +69,22 @@ def test_get_agent_status(client):
 @pytest.mark.api
 @pytest.mark.tdd
 def test_start_agent(client):
-    """Test starting an agent."""
+    """Starting a component is a high-risk, approval-gated action."""
     response = client.post("/api/v1/agents/planner/start")
-    assert response.status_code == 501
-    assert "not implemented" in response.json()["detail"]
+    assert response.status_code == 403
+    assert response.json()["detail"]["requires_approval"] is True
 
 
 @pytest.mark.api
 @pytest.mark.tdd
 def test_stop_agent(client):
-    """Test stopping an agent."""
+    """Emergency stop stays available and reports a real persisted state."""
     response = client.post("/api/v1/agents/planner/stop")
-    assert response.status_code == 501
-    assert "not implemented" in response.json()["detail"]
+    assert response.status_code == 200
+    data = response.json()
+    assert data["success"] is True
+    assert data["invocation_receipt"]["action_name"] == "stop"
+    assert data["state"]["status"] == "stopped"
 
 
 # === AGENT LOGS ===
@@ -117,5 +120,5 @@ def test_update_agent_config(client):
         "max_retries": 5,
         "timeout": 60
     })
-    assert response.status_code == 501
-    assert "restart" in response.json()["detail"]
+    assert response.status_code == 403
+    assert response.json()["detail"]["requires_approval"] is True

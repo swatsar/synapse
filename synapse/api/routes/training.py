@@ -91,8 +91,7 @@ async def list_snapshots() -> dict[str, Any]:
     return {"snapshots": _snapshots().list(), "protocol_version": PROTOCOL_VERSION}
 
 
-@router.post("/snapshots")
-async def create_snapshot(request: SnapshotRequest) -> dict[str, Any]:
+async def _create_snapshot_impl(request: SnapshotRequest) -> dict[str, Any]:
     store = _experience_store()
     try:
         snapshot = _snapshots().create(
@@ -103,6 +102,21 @@ async def create_snapshot(request: SnapshotRequest) -> dict[str, Any]:
     finally:
         store.close()
     return {"snapshot": snapshot.to_dict(), "protocol_version": PROTOCOL_VERSION}
+
+
+@router.post("/snapshots")
+async def create_snapshot(
+    request: SnapshotRequest,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    result = await _gated_training_invoke(
+        "snapshot",
+        request.model_dump(),
+        key=idempotency_key,
+        approval_id=approval_id,
+    )
+    return {**result, "protocol_version": PROTOCOL_VERSION}
 
 
 @router.post("/preflight")
@@ -116,8 +130,7 @@ async def training_preflight(request: TrainingRequest) -> dict[str, Any]:
     return result.to_dict()
 
 
-@router.post("/run")
-async def run_training(request: TrainingRequest) -> dict[str, Any]:
+async def _run_training_impl(request: TrainingRequest) -> dict[str, Any]:
     base_model = _resolve_model(request.model_id)
     try:
         snapshot = _snapshots().load(request.snapshot_id)
@@ -178,6 +191,21 @@ async def run_training(request: TrainingRequest) -> dict[str, Any]:
     return {"training": evidence, "protocol_version": PROTOCOL_VERSION}
 
 
+@router.post("/run")
+async def run_training(
+    request: TrainingRequest,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    result = await _gated_training_invoke(
+        "train",
+        {**request.model_dump(), "mode_job": False},
+        key=idempotency_key,
+        approval_id=approval_id,
+    )
+    return {**result, "protocol_version": PROTOCOL_VERSION}
+
+
 # ----------------------------------------------------------------------
 # Adapter history, pinning and rollback
 # ----------------------------------------------------------------------
@@ -195,6 +223,68 @@ def _adapter_payload() -> dict[str, Any]:
     }
 
 
+async def _gated_training_invoke(
+    action: str,
+    params: dict[str, Any],
+    *,
+    key: str | None,
+    approval_id: str | None,
+):
+    from fastapi import HTTPException
+
+    from synapse.api.invocation_service import get_invocation_service
+    from synapse.core.invocation import (
+        ApprovalReference,
+        InvocationRequest,
+        InvocationStatus,
+        action_fingerprint,
+    )
+    from synapse.security.principal import operator_principal
+
+    service = get_invocation_service()
+    approval = None
+    if approval_id:
+        approval = ApprovalReference(
+            approval_id=approval_id,
+            fingerprint=action_fingerprint("model", action, params),
+        )
+    result = await service.invoke(
+        InvocationRequest(
+            principal=operator_principal(
+                service.capability_manager,
+                workspace_root=service.workspace_root,
+                principal_id="api-operator",
+            ),
+            action_type="model",
+            action_name=action,
+            params=params,
+            idempotency_key=key,
+            approval=approval,
+            resource_scope=(str(service.workspace_root),),
+            deadline=None,
+            workspace_id=str(service.workspace_root),
+        )
+    )
+    if not result.success:
+        detail = {
+            "status": result.status.value,
+            "error": result.error,
+            "requires_approval": bool(result.requires_approval),
+            "invocation_receipt": result.receipt,
+        }
+        if result.status is InvocationStatus.APPROVAL_REQUIRED:
+            detail.update(result.result or {})
+        code = (
+            403
+            if result.status in (InvocationStatus.DENIED, InvocationStatus.APPROVAL_REQUIRED)
+            else 404 if result.status is InvocationStatus.NOT_FOUND
+            else 409 if result.status is InvocationStatus.CONFLICT
+            else 502
+        )
+        raise HTTPException(status_code=code, detail=detail)
+    return {**(result.result or {}), "invocation_receipt": result.receipt}
+
+
 @router.get("/adapters")
 async def adapters_history() -> dict[str, Any]:
     """Full adapter history with pin/selection state for rollback."""
@@ -202,24 +292,31 @@ async def adapters_history() -> dict[str, Any]:
 
 
 @router.post("/adapters/{name}/activate")
-async def activate_adapter(name: str) -> dict[str, Any]:
-    """Pin a promoted adapter; inference loads it on the next response."""
-    try:
-        payload = pin_adapter(_workspace(), name)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    _clear_adapter_cache()
-    return _adapter_payload() | {"activation": payload}
+async def activate_adapter(
+    name: str,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Pin a promoted adapter through the invocation gate."""
+    result = await _gated_training_invoke(
+        "adapter_activate",
+        {"adapter_name": name},
+        key=idempotency_key,
+        approval_id=approval_id,
+    )
+    return {**result, "protocol_version": PROTOCOL_VERSION}
 
 
 @router.post("/adapters/auto")
-async def activate_newest_adapter() -> dict[str, Any]:
-    """Drop the pin and return to newest-promoted selection."""
-    unpin_adapter(_workspace())
-    _clear_adapter_cache()
-    return _adapter_payload() | {"activation": {"pinned": None}}
+async def activate_newest_adapter(
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Drop the pin through the invocation gate."""
+    result = await _gated_training_invoke(
+        "adapter_activate", {}, key=idempotency_key, approval_id=approval_id
+    )
+    return {**result, "protocol_version": PROTOCOL_VERSION}
 
 
 # ----------------------------------------------------------------------
@@ -243,8 +340,7 @@ def _blocked_evidence(
     )
 
 
-@router.post("/runs", status_code=202)
-async def start_training_job(request: TrainingRequest) -> dict[str, Any]:
+async def _start_training_job_impl(request: TrainingRequest) -> dict[str, Any]:
     """Queue a real training run and return immediately with a job id."""
     base_model = _resolve_model(request.model_id)
     try:
@@ -310,6 +406,21 @@ async def start_training_job(request: TrainingRequest) -> dict[str, Any]:
     }
 
 
+@router.post("/runs", status_code=202)
+async def start_training_job(
+    request: TrainingRequest,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    result = await _gated_training_invoke(
+        "train",
+        {**request.model_dump(), "mode_job": True},
+        key=idempotency_key,
+        approval_id=approval_id,
+    )
+    return {**result, "protocol_version": PROTOCOL_VERSION}
+
+
 @router.get("/runs")
 async def list_training_jobs(limit: int = 20) -> dict[str, Any]:
     return {"jobs": TrainingJobs(_workspace()).list(limit=limit),
@@ -324,8 +435,7 @@ async def get_training_job(run_id: str) -> dict[str, Any]:
     return {"job": job, "protocol_version": PROTOCOL_VERSION}
 
 
-@router.post("/runs/{run_id}/cancel")
-async def cancel_training_job(run_id: str) -> dict[str, Any]:
+async def _cancel_training_job_impl(run_id: str) -> dict[str, Any]:
     jobs = TrainingJobs(_workspace())
     job = jobs.get(run_id)
     if job is None:
@@ -337,6 +447,21 @@ async def cancel_training_job(run_id: str) -> dict[str, Any]:
         "reason": None if cancelled else "job_unknown_or_terminal",
         "protocol_version": PROTOCOL_VERSION,
     }
+
+
+@router.post("/runs/{run_id}/cancel")
+async def cancel_training_job(
+    run_id: str,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    result = await _gated_training_invoke(
+        "cancel",
+        {"run_id": run_id},
+        key=idempotency_key,
+        approval_id=approval_id,
+    )
+    return {**result, "protocol_version": PROTOCOL_VERSION}
 
 
 __all__ = ["router"]

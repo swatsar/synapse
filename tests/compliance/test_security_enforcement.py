@@ -16,9 +16,15 @@ class TestCapabilityEnforcement:
     
     @pytest.fixture
     def capability_manager(self):
-        """Create CapabilityManager instance."""
+        """Create CapabilityManager instance with an explicit grant.
+
+        A capability check is the intersection of the manager grant and the
+        delegation context, so the manager must hold the grant too.
+        """
         from synapse.security.capability_manager import CapabilityManager
-        return CapabilityManager()
+        manager = CapabilityManager()
+        manager.grant("fs:read:/workspace/**")
+        return manager
     
     @pytest.fixture
     def execution_context(self):

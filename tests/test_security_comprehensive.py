@@ -186,18 +186,31 @@ class TestCapabilityManagerComprehensive:
     
     @pytest.mark.asyncio
     async def test_check_single_capability_wildcard(self, capability_manager, test_context):
-        """Test _check_single_capability with wildcard in context."""
+        """A context wildcard still requires a manager grant."""
         test_context.capabilities = ["*"]
-        
+        capability_manager.grant("*")
+
         result = await capability_manager._check_single_capability(test_context, "any:capability")
-        
+
         assert result == True
+
+    @pytest.mark.asyncio
+    async def test_check_single_capability_context_wildcard_without_grant_denied(
+        self, capability_manager, test_context
+    ):
+        """A context wildcard must never mint a capability the manager lacks."""
+        test_context.capabilities = ["*"]
+
+        result = await capability_manager._check_single_capability(test_context, "any:capability")
+
+        assert result == False
     
     @pytest.mark.asyncio
     async def test_check_single_capability_match(self, capability_manager, test_context):
         """Test _check_single_capability with matching capability."""
+        capability_manager.grant("fs:read:/workspace/**")
         result = await capability_manager._check_single_capability(test_context, "fs:read:/workspace/file.txt")
-        
+
         assert result == True
     
     @pytest.mark.asyncio

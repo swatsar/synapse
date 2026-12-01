@@ -52,3 +52,23 @@ def test_cluster_wide_rollback(cp_manager, rb_manager):
 def test_audit_log_records_checkpoint_ops(cp_manager, capability_manager):
     cp = cp_manager.create_checkpoint(state={})
     assert cp.id is not None
+
+
+@pytest.mark.unit
+def test_audit_log_detects_changed_entry_and_protects_exported_chain():
+    audit = AuditLogger()
+    audit.log_event("checkpoint", {"id": "snapshot-1"})
+    audit.log_event("restore", {"id": "snapshot-1"})
+    assert audit.verify_integrity()
+    audit.export()["hash_chain"].clear()
+    assert audit.verify_integrity()
+    audit.get_entries()[0].event_type = "unexpected_action"
+    assert not audit.verify_integrity()
+
+
+@pytest.mark.unit
+def test_audit_log_detects_changed_payload():
+    audit = AuditLogger()
+    audit.log_event("checkpoint", {"id": "snapshot-1"})
+    audit.get_entries()[0].data["id"] = "snapshot-2"
+    assert not audit.verify_integrity()

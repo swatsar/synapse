@@ -65,6 +65,7 @@ dev = [
     "pytest-asyncio>=0.21.0",
     "pytest-cov>=4.0.0",
     "pytest-xdist>=3.0.0",
+    "httpx2>=2.17.0",  # silences StarletteDeprecationWarning for starlette.testclient
     "coverage>=7.0.0",
     "freezegun>=1.2.0",
     "moto>=4.0.0",
@@ -73,6 +74,14 @@ dev = [
 ]
 full = [
     "synapse-agent[gui,dev]",
+]
+evaluation = [
+    # Required only for the opt-in real local evaluation suite (RSS measurement).
+    "psutil>=5.9.0",
+]
+curriculum = [
+    # Optional: parse official federal curriculum PDFs into grounded competencies.
+    "pypdf>=5.0.0",
 ]
 training = [
     "torch==2.8.0",

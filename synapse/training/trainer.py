@@ -13,7 +13,7 @@ import hashlib
 import json
 import os
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -48,6 +48,7 @@ class TrainingRunEvidence:
     blockers: tuple[str, ...] = ()
     mode: str = "lora"
     error: str | None = None
+    diagnostics: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self) | {"protocol_version": "1.0"}
@@ -125,6 +126,117 @@ def _training_text(record: Any) -> str:
     if value:
         return f"User: {record.objective}\nAssistant: {value}"
     return ""
+
+
+def _assistant_target(record: Any) -> str:
+    """Strip the ExperienceStore 'User: ...\\nAssistant: ' envelope.
+
+    ``feedback['training_text']`` is stored as a full transcript by convention.
+    With a chat template the user turn is supplied separately as ``objective``;
+    supervising the whole transcript would teach the model to repeat the
+    question inside its own answer (observed by the P1.15 v2 token audit).
+    """
+    feedback = getattr(record, "feedback", {}) or {}
+    value = feedback.get("training_text") or feedback.get("response") or ""
+    text = str(value)
+    marker = "\nAssistant: "
+    if text.startswith("User: ") and marker in text:
+        return text.split(marker, 1)[1]
+    return text
+
+
+def _as_token_ids(value: Any) -> list[int]:
+    if hasattr(value, "tolist"):
+        value = value.tolist()
+    if isinstance(value, list) and value and isinstance(value[0], list):
+        value = value[0]
+    return [int(item) for item in value]
+
+
+def _chat_example(
+    tokenizer: Any,
+    objective: str,
+    response: str,
+    *,
+    max_length: int,
+    system_prompt: str | None = None,
+    enable_thinking: bool | None = None,
+) -> dict[str, Any]:
+    """Encode ONE example with the inference chat template.
+
+    Only assistant tokens are supervised. This removes the train/inference
+    prompt-format mismatch and prevents prompt tokens from dominating loss.
+    """
+    template = getattr(tokenizer, "chat_template", None)
+    if not template:
+        text = f"User: {objective}\nAssistant: {response}"
+        encoded = tokenizer(text, return_tensors="pt", truncation=True, max_length=max_length)
+        ids = _as_token_ids(encoded["input_ids"])
+        return {
+            "input_ids": ids, "labels": list(ids),
+            "format": "raw_fallback", "truncated": len(ids) >= max_length,
+            "supervised_tokens": len(ids),
+        }
+    system = system_prompt or (
+        "Ты — Synapse, автономный ИИ-агент для программирования и разработки. "
+        "Отвечай на языке пользователя. Не утверждай, что выполнил действие, "
+        "если инструмент не вернул результат."
+    )
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": str(objective)},
+        {"role": "assistant", "content": str(response)},
+    ]
+    try:
+        full_kwargs: dict[str, Any] = {"tokenize": True, "add_generation_prompt": False}
+        prompt_kwargs: dict[str, Any] = {"tokenize": True, "add_generation_prompt": True}
+        if enable_thinking is not None:
+            full_kwargs["enable_thinking"] = enable_thinking
+            prompt_kwargs["enable_thinking"] = enable_thinking
+        full_ids = tokenizer.apply_chat_template(messages, **full_kwargs)
+        prompt_ids = tokenizer.apply_chat_template(messages[:-1], **prompt_kwargs)
+    except (TypeError, ValueError, AttributeError):
+        text = f"User: {objective}\nAssistant: {response}"
+        encoded = tokenizer(text, return_tensors="pt", truncation=True, max_length=max_length)
+        ids = _as_token_ids(encoded["input_ids"])
+        return {
+            "input_ids": ids, "labels": list(ids),
+            "format": "raw_fallback", "truncated": len(ids) >= max_length,
+            "supervised_tokens": len(ids),
+        }
+    if isinstance(full_ids, dict):
+        full_ids = list(full_ids.get("input_ids", []))
+    if isinstance(prompt_ids, dict):
+        prompt_ids = list(prompt_ids.get("input_ids", []))
+    full_ids = list(full_ids)[:max_length]
+    prompt_len = min(len(prompt_ids), len(full_ids))
+    labels = [-100] * prompt_len + list(full_ids[prompt_len:])
+    supervised = sum(1 for value in labels if value != -100)
+    return {
+        "input_ids": full_ids, "labels": labels, "format": "chat_template",
+        "truncated": len(full_ids) >= max_length, "supervised_tokens": supervised,
+        "prompt_tokens": prompt_len, "total_tokens": len(full_ids),
+    }
+
+
+def _collate_chat(examples: list[dict[str, Any]], pad_id: int) -> dict[str, Any]:
+    """Right-pad token ids and labels; pads never contribute to loss."""
+    import torch
+
+    width = max(len(item["input_ids"]) for item in examples)
+    input_ids: list[list[int]] = []
+    labels: list[list[int]] = []
+    attention: list[list[int]] = []
+    for item in examples:
+        gap = width - len(item["input_ids"])
+        input_ids.append(item["input_ids"] + [pad_id] * gap)
+        labels.append(item["labels"] + [-100] * gap)
+        attention.append([1] * len(item["input_ids"]) + [0] * gap)
+    return {
+        "input_ids": torch.tensor(input_ids, dtype=torch.long),
+        "labels": torch.tensor(labels, dtype=torch.long),
+        "attention_mask": torch.tensor(attention, dtype=torch.long),
+    }
 
 
 def _behavior_probes(records: list[Any], *, limit: int = 4) -> list[dict[str, Any]]:
@@ -335,6 +447,14 @@ def train_lora(
     micro_batch_size: int | None = None,
     gradient_accumulation_steps: int = 0,
     metadata: dict[str, Any] | None = None,
+    chat_template: bool = False,
+    system_prompt: str | None = None,
+    enable_thinking: bool = False,
+    diagnose_class: bool = False,
+    diagnostic_prompts: list[str] | None = None,
+    p116_class_focused: bool = False,
+    p116_alpha: float = 0.8,
+    p116_checkpoints: tuple[int, ...] = (2, 5, 10),
     should_cancel: Callable[[], bool] | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> TrainingRunEvidence:
@@ -433,6 +553,55 @@ def train_lora(
         str(base_path), local_files_only=True, dtype=dtype,
     ).to(device)
     model.config.use_cache = False
+    chat_examples: list[dict[str, Any]] = []
+    if chat_template:
+        for record in records:
+            response = _assistant_target(record)
+            chat_examples.append(_chat_example(
+                tokenizer,
+                getattr(record, "objective", ""),
+                str(response),
+                max_length=max_length,
+                system_prompt=system_prompt,
+                enable_thinking=enable_thinking,
+            ))
+        if p116_class_focused:
+            # Isolated P1.16 mode: replace targets with minimal JSON and align
+            # the boolean value token positions on the exact chat sequence.
+            from synapse.learning.p116_contract import (
+                align_class_tokens, parse_minimal_verdict,
+            )
+
+            for record, example in zip(records, chat_examples):
+                response = _assistant_target(record)
+                correct = parse_minimal_verdict(response)
+                if correct is None:
+                    return TrainingRunEvidence(
+                        status="blocked", run_id=run_id, base_model=str(base_path),
+                        base_model_hash=base_hash, snapshot_id=snapshot.snapshot_id,
+                        snapshot_manifest_hash=snapshot.manifest_hash, adapter_path=None,
+                        blockers=("p116_minimal_target_required",), mode=mode,
+                    )
+                aligned = align_class_tokens(
+                    tokenizer=tokenizer,
+                    objective=getattr(record, "objective", ""),
+                    correct=correct,
+                    enable_thinking=enable_thinking,
+                    system_prompt=system_prompt,
+                )
+                example["input_ids"] = aligned.full_token_ids
+                example["labels"] = aligned.labels
+                example["class_positions"] = aligned.class_positions
+                example["class_token_fraction"] = aligned.class_token_fraction
+                example["supervised_tokens"] = aligned.supervised_count
+                example["truncated"] = False
+        if not any(item["supervised_tokens"] > 0 for item in chat_examples):
+            return TrainingRunEvidence(
+                status="blocked", run_id=run_id, base_model=str(base_path),
+                base_model_hash=base_hash, snapshot_id=snapshot.snapshot_id,
+                snapshot_manifest_hash=snapshot.manifest_hash, adapter_path=None,
+                blockers=("no_supervised_tokens_in_chat_template",), mode=mode,
+            )
     if _cancelled():
         return _cancelled_evidence()
     _progress("measuring_holdout")
@@ -466,6 +635,23 @@ def train_lora(
     model = get_peft_model(model, peft_config)
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total = sum(p.numel() for p in model.parameters())
+
+    class_probe_before: list[dict[str, Any]] = []
+    if diagnose_class and diagnostic_prompts:
+        from synapse.learning.label_diagnostics import class_preference
+        from synapse.llm.local_model import LocalTransformersProvider
+
+        previous_mode = model.training
+        model.eval()
+        for prompt in diagnostic_prompts[:8]:
+            formatted = LocalTransformersProvider._format_prompt(
+                tokenizer, prompt, enable_thinking=enable_thinking
+            )
+            class_probe_before.append(class_preference(
+                model=model, tokenizer=tokenizer, prompt_text=formatted, device=device,
+            ))
+        if previous_mode:
+            model.train()
     # Micro-batching keeps the forward/backward graph small. Gradient
     # accumulation preserves an effective full-dataset step, so this is a
     # memory fix, not a change in what the adapter learns.
@@ -481,7 +667,59 @@ def train_lora(
         accumulate = len(batches)
     accumulate = max(1, min(accumulate, len(batches)))
     optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=learning_rate)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    initial_params = [p.detach().clone() for p in trainable_params]
     model.train()
+    diagnostics: dict[str, Any] = {
+        "format": "chat_template" if chat_template else "raw",
+        "examples": len(records),
+        "supervised_tokens": (
+            sum(item["supervised_tokens"] for item in chat_examples) if chat_template else None
+        ),
+        "truncated_examples": (
+            sum(1 for item in chat_examples if item["truncated"]) if chat_template else None
+        ),
+        "sample_token_ids": chat_examples[0]["input_ids"][:24] if chat_examples else [],
+        "sample_labels": chat_examples[0]["labels"][:24] if chat_examples else [],
+        "grad_norms": [], "nonzero_grad_counts": [], "lora_delta_norms": [],
+        "losses": [],
+        "class_preference_before": class_probe_before,
+        "class_preference_after": [],
+        "p116": ({
+            "alpha": p116_alpha,
+            "class_token_fraction": (
+                sum(e.get("class_token_fraction", 0) for e in chat_examples)
+                / max(1, len(chat_examples))
+            ),
+            "checkpoints": {},
+            "class_losses": [], "nonclass_losses": [],
+            "total_losses": [], "weighted_class": [], "weighted_nonclass": [],
+        } if p116_class_focused else None),
+    }
+    if chat_examples and chat_template:
+        from synapse.learning.label_diagnostics import supervised_token_audit
+
+        diagnostics["supervised_audits"] = []
+        for example in chat_examples[:4]:
+            prompt_ids = [
+                token for token, label in zip(example["input_ids"], example["labels"])
+                if label == -100
+            ]
+            diagnostics["supervised_audits"].append(supervised_token_audit(
+                tokenizer=tokenizer,
+                prompt_text=tokenizer.decode(prompt_ids, skip_special_tokens=False),
+                response_text="",
+                input_ids=example["input_ids"], labels=example["labels"],
+            ))
+    # Class-token loss isolates the gradient signal on the boolean literal
+    # from loss on the JSON skeleton / explanation text. It is a read-only
+    # diagnostic: it never changes what the optimizer sees.
+    class_token_ids_list: list[int] = []
+    if diagnose_class:
+        from synapse.learning.label_diagnostics import class_token_ids
+
+        class_token_ids_list = list(class_token_ids(tokenizer).values())
+    class_token_losses: list[float] = []
     final_loss: float | None = None
     cursor = 0
     total_steps = max(1, steps)
@@ -494,29 +732,112 @@ def train_lora(
             for _ in range(accumulate):
                 if _cancelled():
                     return _cancelled_evidence()
-                batch = batches[cursor % len(batches)]
                 cursor += 1
-                encoded = tokenizer(
-                    batch, return_tensors="pt", padding=True, truncation=True,
-                    max_length=max_length,
-                )
+                if chat_examples:
+                    offset = (cursor - 1) % len(chat_examples)
+                    chosen = chat_examples[offset:offset + micro_batch_size]
+                    if not chosen:
+                        chosen = chat_examples[:micro_batch_size]
+                    encoded = _collate_chat(chosen, tokenizer.pad_token_id or tokenizer.eos_token_id)
+                else:
+                    batch = batches[cursor % len(batches)]
+                    encoded = tokenizer(
+                        batch, return_tensors="pt", padding=True, truncation=True,
+                        max_length=max_length,
+                    )
+                    encoded["labels"] = _masked_labels(encoded["input_ids"], encoded["attention_mask"])
                 input_ids = encoded["input_ids"].to(device)
                 attention_mask = encoded["attention_mask"].to(device)
-                labels = _masked_labels(input_ids, attention_mask)
+                labels = encoded["labels"].to(device)
                 output = model(
                     input_ids=input_ids, attention_mask=attention_mask, labels=labels,
                 )
-                loss = output.loss
+                if p116_class_focused:
+                    from synapse.learning.p116_loss import class_focused_loss
+
+                    per_sample_positions = [
+                        item.get("class_positions", []) for item in chosen
+                    ]
+                    p116_out = class_focused_loss(
+                        logits=output.logits, labels=labels,
+                        class_positions=per_sample_positions, alpha=p116_alpha,
+                    )
+                    loss = p116_out["loss"]
+                    p116 = diagnostics["p116"]
+                    p116["class_losses"].append(p116_out["loss_class"])
+                    p116["nonclass_losses"].append(p116_out["loss_nonclass"])
+                    p116["total_losses"].append(p116_out["loss_total"])
+                    p116["weighted_class"].append(p116_out["weighted_class_contribution"])
+                    p116["weighted_nonclass"].append(p116_out["weighted_nonclass_contribution"])
+                else:
+                    loss = output.loss
                 if not torch.isfinite(loss):
                     raise RuntimeError("non-finite training loss")
+                if class_token_ids_list and getattr(output, "logits", None) is not None:
+                    class_tensor = torch.tensor(class_token_ids_list, device=device)
+                    label_mask = torch.isin(labels[:, 1:], class_tensor)
+                    if bool(label_mask.any().item()):
+                        selected_logits = output.logits[:, :-1, :].float()[label_mask]
+                        selected_labels = labels[:, 1:][label_mask]
+                        class_loss = torch.nn.functional.cross_entropy(
+                            selected_logits, selected_labels, reduction="mean"
+                        )
+                        class_token_losses.append(float(class_loss.detach().cpu().item()))
                 (loss / accumulate).backward()
                 step_losses.append(float(loss.detach().cpu().item()))
+            grads = [p.grad for p in trainable_params if p.grad is not None]
+            if grads:
+                diagnostics["grad_norms"].append(round(
+                    float(torch.stack([g.detach().float().norm() for g in grads]).norm().item()), 6
+                ))
+                diagnostics["nonzero_grad_counts"].append(
+                    int(sum(int((g.detach() != 0).sum().item()) for g in grads))
+                )
             optimizer.step()
+            diagnostics["lora_delta_norms"].append(round(float(torch.stack([
+                (p.detach().float() - initial.detach().float()).norm()
+                for p, initial in zip(trainable_params, initial_params)
+            ]).norm().item()), 6))
             final_loss = sum(step_losses) / len(step_losses)
+            diagnostics["losses"].append(round(float(final_loss), 6))
+            if class_token_losses:
+                diagnostics["class_target_loss"] = round(
+                    sum(class_token_losses) / len(class_token_losses), 6
+                )
+                diagnostics["class_token_positions"] = len(class_token_losses)
+            if p116_class_focused and (step_index + 1) in p116_checkpoints:
+                p116 = diagnostics["p116"]
+                p116["checkpoints"][str(step_index + 1)] = {
+                    "loss_total": round(float(final_loss), 6),
+                    "loss_class": (
+                        round(p116["class_losses"][-1], 6) if p116["class_losses"] else None
+                    ),
+                    "loss_nonclass": (
+                        round(p116["nonclass_losses"][-1], 6)
+                        if p116["nonclass_losses"] else None
+                    ),
+                    "lora_delta": diagnostics["lora_delta_norms"][-1],
+                    "grad_norm": diagnostics["grad_norms"][-1] if diagnostics["grad_norms"] else None,
+                }
             _progress(
                 "training", step=step_index + 1, steps=total_steps,
                 loss=final_loss,
             )
+        if diagnose_class and diagnostic_prompts:
+            from synapse.learning.label_diagnostics import class_preference
+            from synapse.llm.local_model import LocalTransformersProvider
+
+            previous_mode = model.training
+            model.eval()
+            for prompt in diagnostic_prompts[:8]:
+                formatted = LocalTransformersProvider._format_prompt(
+                    tokenizer, prompt, enable_thinking=enable_thinking
+                )
+                diagnostics["class_preference_after"].append(class_preference(
+                    model=model, tokenizer=tokenizer, prompt_text=formatted, device=device,
+                ))
+            if previous_mode:
+                model.train()
         if _cancelled():
             return _cancelled_evidence()
         _progress("saving_adapter", steps=total_steps)
@@ -588,6 +909,7 @@ def train_lora(
             "behavioral_passed_before": behavioral_before,
             "behavioral_passed_after": behavioral_after,
             "behavioral_gate": behavioral_gate,
+            "diagnostics": diagnostics,
         }
         if metadata:
             manifest["metadata"] = dict(metadata)
@@ -611,7 +933,7 @@ def train_lora(
             behavioral_passed_before=behavioral_before,
             behavioral_passed_after=behavioral_after,
             behavioral_gate=behavioral_gate,
-            reload_forward_pass=True, mode=mode,
+            reload_forward_pass=True, mode=mode, diagnostics=diagnostics,
         )
     except Exception as exc:
         return TrainingRunEvidence(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 
 from synapse.api.app import app
@@ -14,7 +15,7 @@ def test_integrations_inventory_is_truthful(monkeypatch):
     # is actually healthy (observed only in the full suite).
     monkeypatch.setattr(
         opencode_bridge, "quota_status",
-        lambda: {
+        lambda model_id=None: {
             "exhausted": False, "message": None,
             "retry_after_seconds": 0, "reset_at": None,
             "protocol_version": opencode_bridge.PROTOCOL_VERSION,
@@ -38,6 +39,24 @@ def test_integrations_inventory_is_truthful(monkeypatch):
     assert "legacy_velly" not in data
 
 
+def test_opencode_status_enforces_api_key_when_configured(monkeypatch):
+    """The OpenCode status endpoint requires the server API key when set.
+
+    The UI shows a friendly, actionable message for this 401 (settings.js), so
+    a locked-down server is not silently "broken" for the user.
+    """
+    monkeypatch.setenv("SYNAPSE_API_KEY", "synapse-test-key")
+    with TestClient(app) as client:
+        denied = client.get("/api/v1/integrations/opencode")
+        assert denied.status_code == 401
+        assert "X-API-Key" in denied.json()["message"]
+        ok = client.get(
+            "/api/v1/integrations/opencode",
+            headers={"X-API-Key": "synapse-test-key"},
+        )
+        assert ok.status_code == 200
+
+
 def test_opencode_payload_does_not_expose_velly_state():
     with TestClient(app) as client:
         response = client.get("/api/v1/integrations/opencode")
@@ -48,6 +67,31 @@ def test_opencode_payload_does_not_expose_velly_state():
         assert removed not in payload
     assert isinstance(payload.get("agents"), list)
     assert all(agent["id"] in {"codex", "claude_code"} for agent in payload["agents"])
+
+
+@pytest.mark.parametrize("invalid_command", [[], ["   "], ["stand-in-cli", "  "]])
+def test_invalid_executor_command_is_422_and_preserves_config(
+    tmp_path, monkeypatch, invalid_command
+):
+    from synapse.integrations.control_plane import IntegrationControlPlane
+
+    monkeypatch.setenv("SYNAPSE_WORKSPACE_ROOT", str(tmp_path))
+    client = TestClient(app)  # no lifespan; PATCH persists argv, never executes it
+    url = "/api/v1/integrations/executors/codex"
+
+    response = client.patch(
+        url, json={"command": ["stand-in-cli"], "enabled": False}
+    )
+    assert response.status_code == 200
+    assert response.json()["config"]["command"] == ["stand-in-cli"]
+    assert response.json()["config"]["enabled"] is False
+
+    response = client.patch(url, json={"command": invalid_command})
+    assert response.status_code == 422
+
+    config = IntegrationControlPlane().executor_config().get("codex", {})
+    assert config["command"] == ["stand-in-cli"]
+    assert config["enabled"] is False
 
 
 def test_runtime_info_explains_api_key_scope(monkeypatch):

@@ -128,7 +128,13 @@ async def delete_mcp(server_id: str) -> dict[str, Any]:
 async def update_executor(executor_id: str, data: ExecutorUpdate) -> dict[str, Any]:
     if executor_id not in {"codex", "claude_code"}:
         raise HTTPException(status_code=404, detail="executor not found")
-    config = get_control_plane().update_executor(executor_id, **data.model_dump(exclude_none=True))
+    try:
+        config = get_control_plane().update_executor(executor_id, **data.model_dump(exclude_none=True))
+    except ValueError as exc:
+        # Invalid argv is user input (mirrors the MCP update route). Only the
+        # control plane's validation raises ValueError; persistence failures
+        # (OSError, etc.) still propagate as server errors.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {"executor": executor_id, "config": config, "protocol_version": "1.0"}
 
 
@@ -170,16 +176,85 @@ async def list_agents() -> dict[str, Any]:
     }
 
 
+def _gate_service():
+    from synapse.api.invocation_service import get_invocation_service
+
+    return get_invocation_service()
+
+
+def _gate_principal(service):
+    from synapse.security.principal import operator_principal
+
+    return operator_principal(
+        service.capability_manager,
+        workspace_root=service.workspace_root,
+        principal_id="api-operator",
+    )
+
+
+async def _gate_invoke(service, action, params, *, key, approval_id=None, scope=(), deadline=None):
+    from synapse.core.invocation import (
+        ApprovalReference,
+        InvocationRequest,
+        InvocationStatus,
+        action_fingerprint,
+    )
+
+    approval = None
+    if approval_id:
+        approval = ApprovalReference(
+            approval_id=approval_id,
+            fingerprint=action_fingerprint("agent", action, params),
+        )
+    result = await service.invoke(
+        InvocationRequest(
+            principal=_gate_principal(service),
+            action_type="agent",
+            action_name=action,
+            params=params,
+            idempotency_key=key,
+            approval=approval,
+            resource_scope=tuple(scope),
+            deadline=deadline,
+            workspace_id=str(service.workspace_root),
+        )
+    )
+    if not result.success:
+        detail = {
+            "status": result.status.value,
+            "error": result.error,
+            "requires_approval": bool(result.requires_approval),
+            "invocation_receipt": result.receipt,
+        }
+        if result.status is InvocationStatus.APPROVAL_REQUIRED:
+            detail.update(result.result or {})
+        code = (
+            403
+            if result.status
+            in (InvocationStatus.DENIED, InvocationStatus.APPROVAL_REQUIRED)
+            else 404 if result.status is InvocationStatus.NOT_FOUND
+            else 409 if result.status is InvocationStatus.CONFLICT
+            else 504 if result.status is InvocationStatus.TIMEOUT
+            else 502
+        )
+        raise HTTPException(status_code=code, detail=detail)
+    return {**(result.result or {}), "invocation_receipt": result.receipt}
+
+
 @router.post("/agents/{agent_id}/connect")
-async def connect_agent(agent_id: str) -> dict[str, Any]:
+async def connect_agent(
+    agent_id: str,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
     """Persist the discovered CLI command into the control plane (opt-in enable)."""
-    if agent_id not in {"codex", "claude_code"}:
-        raise HTTPException(status_code=404, detail="agent not found")
-    synced = sync_agents_to_control_plane()
-    entry = next((item for item in synced if item["id"] == agent_id), None)
-    if entry is None:
-        raise HTTPException(status_code=409, detail="agent CLI was not found on this machine")
-    return {"agent": entry, "connected": True, "protocol_version": "1.0"}
+    return await _gate_invoke(
+        _gate_service(),
+        "connect",
+        {"agent_id": agent_id},
+        key=idempotency_key or f"connect:{agent_id}",
+        approval_id=approval_id,
+    )
 
 
 class AgentRunRequest(BaseModel):
@@ -188,45 +263,48 @@ class AgentRunRequest(BaseModel):
     timeout_seconds: float | None = Field(default=None, gt=0, le=3600)
     write_enabled: bool = False
     model: str | None = None
+    delegated_capabilities: list[str] = Field(default_factory=list)
+    approval_id: str | None = None
+    idempotency_key: str | None = None
 
 
 @router.post("/agents/{agent_id}/run")
-async def run_agent(agent_id: str, data: AgentRunRequest) -> dict[str, Any]:
-    """Run one bounded task through an external agent CLI and return its receipt."""
-    if agent_id not in {"codex", "claude_code"}:
-        raise HTTPException(status_code=404, detail="agent not found")
-    harness = CodexHarness() if agent_id == "codex" else ClaudeCodeHarness()
-    if not harness.enabled:
-        raise HTTPException(status_code=409, detail="agent is disabled; enable it in integrations first")
+async def run_agent(
+    agent_id: str,
+    data: AgentRunRequest,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Run one bounded external-agent task through the unified invocation gate."""
+    from datetime import UTC, datetime, timedelta
+
+    service = _gate_service()
     workspace_root = Path(
-        data.workspace_root or os.getenv("SYNAPSE_WORKSPACE_ROOT", os.getcwd())
+        data.workspace_root or str(service.workspace_root)
     ).expanduser().resolve()
-    if not workspace_root.is_dir():
-        raise HTTPException(status_code=422, detail="workspace_root must be an existing directory")
-    request = HarnessRequest(
-        task_id=f"api:{agent_id}",
-        run_id=f"api:{agent_id}",
-        prompt=data.task,
-        workspace_id=str(workspace_root),
-        metadata={
-            "workspace_root": str(workspace_root),
-            "write_enabled": data.write_enabled,
-            "write_confirmation": data.write_enabled,
-            "workspace_scope": str(workspace_root),
-            **({"model": data.model} if data.model else {}),
-        },
-    )
-    if data.timeout_seconds is not None:
-        harness.timeout_seconds = float(data.timeout_seconds)
-    result = await harness.execute(request)
-    return {
-        "agent": agent_id,
-        "success": result.success,
-        "output": result.output,
-        "error": result.error,
-        "receipt": result.receipt,
-        "protocol_version": "1.0",
+    params = {
+        "agent_id": agent_id,
+        "task": data.task,
+        "workspace_root": str(workspace_root),
+        "timeout_seconds": data.timeout_seconds,
+        "write_enabled": data.write_enabled,
+        "model": data.model,
+        "delegated_capabilities": list(data.delegated_capabilities),
     }
+    deadline = (
+        datetime.now(UTC) + timedelta(seconds=data.timeout_seconds)
+        if data.timeout_seconds is not None
+        else None
+    )
+    return await _gate_invoke(
+        service,
+        "invoke",
+        params,
+        key=idempotency_key or data.idempotency_key,
+        approval_id=approval_id or data.approval_id,
+        scope=(str(workspace_root),),
+        deadline=deadline,
+    )
 
 
 @router.get("/velly")

@@ -20,7 +20,12 @@ class ModelManifest(BaseModel):
     local_path: str | None = None
     status: str = "declared"
     artifact_hash: str | None = None
+    artifact_size: int | None = None
     license: str | None = None
+    tenant_id: str = "local"
+    workspace_id: str | None = None
+    status_detail: str = "declared"
+    verification: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
     updated_at: str | None = None
 
@@ -159,6 +164,15 @@ class ModelRegistry:
             models[reconciled.model_id] = reconciled
             self._save(models)
             return reconciled
+
+    def delete(self, model_id: str) -> bool:
+        with self._lock:
+            models = self._load()
+            if model_id not in models:
+                return False
+            del models[model_id]
+            self._save(models)
+            return True
 
     def get(self, model_id: str) -> ModelManifest | None:
         with self._lock:

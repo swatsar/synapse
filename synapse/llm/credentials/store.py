@@ -6,6 +6,7 @@ per-tenant backends. Nothing else in Synapse reads secrets directly.
 """
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import Any
 
@@ -112,6 +113,19 @@ class CredentialStore:
         parsed = SecretRef.parse(ref)
         backend, key = self._select(parsed)
         return await backend.exists(key)
+
+    async def close(self) -> None:
+        """Close backends that own persistent connections."""
+        for backend in self._backends.values():
+            closer = getattr(backend, "close", None)
+            if not callable(closer):
+                continue
+            try:
+                result = closer()
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:  # noqa: BLE001 - shutdown must not fail startup
+                logger.debug("credential backend close failed", exc_info=True)
 
     async def health(self) -> dict[str, Any]:
         return {

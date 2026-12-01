@@ -5,6 +5,7 @@ Integration tests for Platform Tools & Integrations API (/api/v1/platform/*).
 import pytest
 from fastapi.testclient import TestClient
 from synapse.api.app import app
+from synapse.integrations.browser_controller import SecureBrowserController
 
 
 @pytest.fixture
@@ -24,8 +25,15 @@ def test_platform_skills_catalog(client):
     assert "model_route" in skill_ids
 
 
-def test_platform_security_audit(client):
-    res = client.post("/api/v1/platform/security/audit", json={"target_dir": "synapse/security"})
+def test_platform_security_audit(tmp_path, monkeypatch):
+    # InvocationService binds the workspace during the TestClient lifespan, so
+    # point it at an isolated workspace before entering the context manager.
+    monkeypatch.setenv("SYNAPSE_WORKSPACE_ROOT", str(tmp_path))
+    (tmp_path / "benign_fixture.py").write_text("BENIGN_CONSTANT = 1\n", encoding="utf-8")
+
+    with TestClient(app) as local_client:
+        res = local_client.post("/api/v1/platform/security/audit", json={"target_dir": "."})
+
     assert res.status_code == 200
     data = res.json()
     assert "score" in data
@@ -90,12 +98,31 @@ def test_platform_trajectory_sft_and_dpo_exports(client):
     assert "pairs" in data_dpo
 
 
-def test_platform_browser_status_and_execution(client):
+def test_platform_browser_status_and_execution(client, monkeypatch):
     res_status = client.get("/api/v1/platform/browser/status")
     assert res_status.status_code == 200
     status_data = res_status.json()
     assert status_data["status"] == "ready"
     assert "allowed_domains" in status_data
+
+    # Stand in at the Page boundary: the real controller and route still run,
+    # but no browser or network is involved.
+    class LocalPage:
+        url = "about:blank"
+
+        def __init__(self):
+            self.screenshots = 0
+
+        async def screenshot(self, **kwargs):
+            self.screenshots += 1
+            return b"\x89PNG\r\n\x1a\nlocal screenshot"
+
+    page = LocalPage()
+
+    async def fake_ensure_page(self, timeout):
+        return page
+
+    monkeypatch.setattr(SecureBrowserController, "_ensure_page", fake_ensure_page)
 
     # Execute safe action
     res_action = client.post("/api/v1/platform/browser/execute", json={
@@ -106,6 +133,7 @@ def test_platform_browser_status_and_execution(client):
     assert action_data["action"] == "screenshot"
     assert action_data["status"] == "success"
     assert action_data["invocation_receipt"]["action_type"] == "browser"
+    assert page.screenshots == 1
 
 
 def test_platform_learning_patterns_and_optimize_prompts(client):

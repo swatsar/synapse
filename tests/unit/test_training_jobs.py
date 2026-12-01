@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -95,11 +96,28 @@ def test_follower_reports_live_job_and_cancels_via_marker(tmp_path):
     assert job is not None
     assert job["status"] == "running"
 
+    state_path = runs_dir / f"{run_id}.json"
+    before = state_path.read_bytes()
+
     assert follower.cancel(run_id) is True
     marker = runs_dir / f"{run_id}.cancel"
     assert marker.is_file()
-    persisted = json.loads((runs_dir / f"{run_id}.json").read_text(encoding="utf-8"))
-    assert persisted["cancel_requested"] is True
+
+    # A follower publishes only the marker: it must never rewrite the owner's
+    # state file (a stale snapshot could clobber a terminal result published in
+    # the meantime). Verify the invariant byte-for-byte.
+    assert state_path.read_bytes() == before
+
+    # Cancel state is still user-visible through the marker overlay while the
+    # owner's watchdog has not yet persisted its acknowledgement.
+    current = follower.get(run_id)
+    assert current is not None
+    assert current["status"] == "running"
+    assert current["cancel_requested"] is True
+    assert current["cancel_requested_at"] is not None
+    listed = {row["run_id"]: row for row in follower.list()}
+    assert listed[run_id]["cancel_requested"] is True
+    assert listed[run_id]["cancel_requested_at"] is not None
 
 
 def test_stale_remote_job_is_interrupted_and_not_cancellable(tmp_path):
@@ -145,6 +163,42 @@ def test_owner_observes_external_cancel_marker(tmp_path):
     assert not marker.exists()
 
 
+def test_transient_running_persist_failure_does_not_kill_worker(tmp_path, monkeypatch):
+    """A locked state file at startup must not strand a job as 'running'.
+
+    Regression: the worker's first "running" persist was unguarded, so one
+    Windows sharing violation killed the daemon thread. The watchdog kept
+    heartbeating the in-memory snapshot and the job never reached a terminal
+    status -- cancellation and completion were both lost.
+    """
+    jobs = TrainingJobs(tmp_path)  # long heartbeat: the worker writes first
+    real_persist = TrainingJobs._persist
+    injected = {"count": 0}
+
+    def flaky_persist(registry, job):
+        if job.get("status") == "running" and injected["count"] == 0:
+            injected["count"] += 1
+            raise PermissionError(32, "The process cannot access the file")
+        return real_persist(registry, job)
+
+    monkeypatch.setattr(TrainingJobs, "_persist", flaky_persist)
+
+    def runner(run_id, cancel_event, progress):
+        return {"training": {"status": "completed", "run_id": run_id}}
+
+    queued = jobs.submit(runner)
+    final = _wait(jobs, queued["run_id"])
+    assert final["status"] == "completed"
+    assert injected["count"] == 1  # the fault really was exercised
+
+    persisted = json.loads(
+        (tmp_path / ".synapse" / "training_runs" / f"{queued['run_id']}.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert persisted["status"] == "completed"
+
+
 def test_crashed_job_is_failed_not_stuck(tmp_path):
     jobs = TrainingJobs(tmp_path)
 
@@ -178,3 +232,57 @@ def test_orphaned_running_job_is_reported_as_interrupted(tmp_path):
     assert job is not None
     assert job["status"] == "interrupted"
     assert "process stopped" in job["error"]
+
+
+def test_terminal_persist_retries_one_windows_sharing_violation(tmp_path, monkeypatch):
+    """A single transient winerror=32 on the owner's terminal os.replace must
+    not leave a cancelled job reported from memory but still 'running' on disk.
+    """
+    jobs = TrainingJobs(tmp_path)
+    runs_dir = jobs.root  # resolved path, exactly what _persist writes through
+    real_replace = os.replace
+    injected = {"count": 0}
+
+    def sharing_violation() -> PermissionError:
+        exc = PermissionError(32, "The process cannot access the file because it is in use")
+        exc.winerror = 32  # simulate Windows even when the suite runs elsewhere
+        return exc
+
+    def flaky_replace(src, dst):
+        # Only the owner's terminal snapshot of this job gets one violation;
+        # every other write (queued/progress/cancel) is untouched.
+        src_path, dst_path = Path(src), Path(dst)
+        if (
+            injected["count"] == 0
+            and dst_path.parent == runs_dir
+            and '"status": "cancelled"' in src_path.read_text(encoding="utf-8")
+        ):
+            injected["count"] += 1
+            raise sharing_violation()
+        return real_replace(src, dst)
+
+    monkeypatch.setattr("synapse.training.jobs.os.replace", flaky_replace)
+
+    started = threading.Event()
+
+    def runner(run_id, cancel_event, progress):
+        started.set()
+        while not cancel_event.is_set():
+            time.sleep(0.01)
+        return {"training": {"status": "cancelled", "error": "cancelled_by_operator"}}
+
+    queued = jobs.submit(runner)
+    assert started.wait(2.0)
+    assert jobs.cancel(queued["run_id"]) is True
+
+    final = _wait(jobs, queued["run_id"])
+    assert final["status"] == "cancelled"
+    assert injected["count"] == 1  # the fault really was exercised
+
+    # The requested JSON is committed despite the transient sharing violation.
+    persisted = json.loads(
+        (runs_dir / f"{queued['run_id']}.json").read_text(encoding="utf-8")
+    )
+    assert persisted["status"] == "cancelled"
+    assert persisted["cancel_requested"] is True
+    assert persisted["error"] == "cancelled_by_operator"

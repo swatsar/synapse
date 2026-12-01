@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,6 +38,17 @@ _WATCHERS: dict[str, threading.Thread] = {}
 # thread (cancel), so all state-file I/O is serialized and temp names are
 # unique per write attempt.
 _IO_LOCK = threading.RLock()
+
+# Windows can briefly refuse to replace a file that another process still has
+# open (ERROR_SHARING_VIOLATION=32) or has a locked region in
+# (ERROR_LOCK_VIOLATION=33). These are transient, so retry the same staged temp
+# file rather than re-staging from a newer snapshot (which could resurrect
+# stale state). Unrelated PermissionErrors (and every other error) still
+# propagate immediately. The fixed small delay bounds added latency to at most
+# (_REPLACE_ATTEMPTS - 1) * _REPLACE_RETRY_DELAY.
+_WIN_REPLACE_SHARING_WINERRORS = frozenset({32, 33})
+_REPLACE_ATTEMPTS = 5
+_REPLACE_RETRY_DELAY = 0.01
 
 
 def _now() -> str:
@@ -93,7 +105,22 @@ class TrainingJobs:
             tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
             tmp.write_text(payload, encoding="utf-8")
             try:
-                os.replace(tmp, path)
+                for attempt in range(_REPLACE_ATTEMPTS):
+                    try:
+                        os.replace(tmp, path)
+                        return
+                    except PermissionError as exc:
+                        # Retry only a Windows sharing/lock violation. A plain
+                        # PermissionError (no winerror), a different winerror,
+                        # or an exhausted budget propagates as before; a
+                        # permanently failing disk is unchanged by this patch.
+                        if (
+                            getattr(exc, "winerror", None)
+                            not in _WIN_REPLACE_SHARING_WINERRORS
+                            or attempt == _REPLACE_ATTEMPTS - 1
+                        ):
+                            raise
+                        time.sleep(_REPLACE_RETRY_DELAY)
             finally:
                 tmp.unlink(missing_ok=True)
 
@@ -104,6 +131,32 @@ class TrainingJobs:
         except (OSError, ValueError):
             return None
         return payload if isinstance(payload, dict) else None
+
+    def _overlay_cancel_marker(self, job: dict[str, Any]) -> dict[str, Any]:
+        """Expose a cross-process cancel request in a follower's read view.
+
+        A follower never rewrites the owner's state file (a stale ``running``
+        snapshot could otherwise resurrect over the owner's terminal result).
+        Until the owner's watchdog persists its acknowledgement, the marker is
+        the authoritative proof that cancellation was requested, so project it
+        onto ``get``/``list`` for live follower jobs.
+        """
+        run_id = str(job.get("run_id") or "")
+        if not run_id:
+            return job
+        try:
+            with _IO_LOCK:
+                payload = json.loads(self._cancel_path(run_id).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return job
+        if not isinstance(payload, dict):
+            return job
+        job = dict(job)
+        job["cancel_requested"] = True
+        job["cancel_requested_at"] = (
+            job.get("cancel_requested_at") or payload.get("requested_at") or _now()
+        )
+        return job
 
     def _reconcile(self, job: dict[str, Any] | None) -> dict[str, Any] | None:
         """Resolve a queued/running job that is not owned by this process.
@@ -122,11 +175,18 @@ class TrainingJobs:
         last_seen = job.get("heartbeat_at") or job.get("started_at") or job.get("created_at")
         age = self._age_seconds(last_seen)
         if age is not None and age <= self.stale_after:
-            return job
+            return self._overlay_cancel_marker(job)
         job = dict(job)
         job["status"] = "interrupted"
         job["error"] = "training process stopped before the run finished"
         job["completed_at"] = job.get("completed_at") or _now()
+        # The owner may have published its terminal result after our stale
+        # read (slow follower, GC pause, disk stall). Re-read before writing:
+        # a follower must never clobber a completed/failed/cancelled result
+        # with an "interrupted" verdict.
+        fresh = self._load(run_id)
+        if fresh is not None and fresh.get("status") in TERMINAL_STATUSES:
+            return fresh
         try:
             self._persist(job)
         except OSError:
@@ -236,26 +296,27 @@ class TrainingJobs:
                 if cancel_event.is_set():
                     live["cancel_requested"] = True
                 snapshot = dict(live)
-            self._persist(snapshot)
-            result: dict[str, Any] = {}
+            try:
+                self._persist(snapshot)
+            except OSError:
+                # A transient sharing violation on the first "running" write
+                # must not kill the worker thread: the watchdog keeps
+                # persisting the live snapshot and the terminal publish is
+                # best-effort too. Without this guard the job stayed "running"
+                # in memory and on disk forever while the runner never ran.
+                pass
+            final_training: dict[str, Any] = {}
+            final_status = "failed"
+            final_error: str | None = None
             try:
                 result = runner(run_id, cancel_event, _progress) or {}
-                training = result.get("training") or {}
-                status = str(training.get("status") or "completed")
-                if status not in TERMINAL_STATUSES:
-                    status = "completed"
-                with _JOBS_LOCK:
-                    live = _JOBS.get(run_id)
-                    if live is not None:
-                        live["training"] = training
-                        live["status"] = status
-                        live["error"] = training.get("error")
+                final_training = result.get("training") or {}
+                status = str(final_training.get("status") or "completed")
+                final_status = status if status in TERMINAL_STATUSES else "completed"
+                final_error = final_training.get("error")
             except Exception as exc:  # a crashed job must be observable
-                with _JOBS_LOCK:
-                    live = _JOBS.get(run_id)
-                    if live is not None:
-                        live["status"] = "failed"
-                        live["error"] = str(exc)
+                final_status = "failed"
+                final_error = str(exc)
             finally:
                 # Stop the watchdog before writing the terminal snapshot so it
                 # cannot persist a stale "running" heartbeat afterwards.
@@ -269,33 +330,43 @@ class TrainingJobs:
                     self._cancel_path(run_id).unlink(missing_ok=True)
                 except OSError:
                     pass
+                # Keep the terminal persist and its in-memory publication under
+                # the same lock that owner-local cancel uses to acknowledge a
+                # request. Persisting before publishing also means the API never
+                # reports a terminal job before its durable result exists --
+                # when persistence succeeds. If the state file cannot be written
+                # at all (unrecoverable error) the in-memory status is still
+                # published, as elsewhere in this module; durability is
+                # guaranteed only on successful persistence.
                 with _JOBS_LOCK:
                     live = _JOBS.get(run_id)
+                    terminal: dict[str, Any] | None = None
                     if live is not None:
-                        started = live.get("started_at")
                         completed = _now()
-                        live["completed_at"] = completed
-                        live["heartbeat_at"] = completed
+                        terminal = {
+                            "training": final_training,
+                            "status": final_status,
+                            "error": final_error,
+                            "completed_at": completed,
+                            "heartbeat_at": completed,
+                            "progress": dict(live.get("progress") or {}) | {"phase": "done"},
+                        }
+                        started = live.get("started_at")
                         if started:
                             try:
                                 from datetime import datetime as _dt
 
                                 delta = _dt.fromisoformat(completed) - _dt.fromisoformat(started)
-                                live["duration_seconds"] = round(delta.total_seconds(), 3)
+                                terminal["duration_seconds"] = round(delta.total_seconds(), 3)
                             except ValueError:
                                 pass
-                        live["progress"] = dict(live.get("progress") or {}) | {
-                            "phase": "done"
-                        }
-                        snapshot = dict(live)
-                    else:
-                        snapshot = None
                     _CANCEL_EVENTS.pop(run_id, None)
-                if snapshot is not None:
-                    try:
-                        self._persist(snapshot)
-                    except OSError:
-                        pass
+                    if live is not None and terminal is not None:
+                        try:
+                            self._persist(dict(live) | terminal)
+                        except OSError:
+                            pass
+                        live.update(terminal)
 
         thread = threading.Thread(target=_run, name=f"training-{run_id}", daemon=True)
         thread.start()
@@ -345,32 +416,26 @@ class TrainingJobs:
         with _JOBS_LOCK:
             event = _CANCEL_EVENTS.get(run_id)
             live = _JOBS.get(run_id)
+            if live is not None and live.get("status") in TERMINAL_STATUSES:
+                return False
             if event is not None and live is not None:
-                if live.get("status") in TERMINAL_STATUSES:
-                    return False
                 event.set()
                 live["cancel_requested"] = True
                 live["cancel_requested_at"] = live.get("cancel_requested_at") or _now()
                 live["heartbeat_at"] = _now()
-                snapshot = dict(live)
-                local = True
-            else:
-                snapshot = None
-                local = False
-
-        if local:
-            try:
-                marker.parent.mkdir(parents=True, exist_ok=True)
-                marker.write_text(marker_payload, encoding="utf-8")
-            except OSError:
-                pass
-            try:
-                self._persist(snapshot)
-            except OSError:
-                # The in-memory event is already set; a state-file failure must
-                # not turn an accepted cancellation into an HTTP error.
-                pass
-            return True
+                # Persist the acknowledgement while still holding _JOBS_LOCK,
+                # the same lock the worker holds for its terminal publish. A
+                # gap between the signal and this write lets the worker durably
+                # finish first; our earlier running snapshot would then clobber
+                # that result and leave a local marker unconsumed. The event is
+                # the local transport, so no .cancel marker is written here.
+                try:
+                    self._persist(dict(live))
+                except OSError:
+                    # The in-memory event is already set; a state-file failure
+                    # must not turn an accepted cancellation into an HTTP error.
+                    pass
+                return True
 
         # Follower path: reconcile first so a dead owner is reported as
         # interrupted instead of accepting a cancellation nobody will consume.
@@ -382,14 +447,12 @@ class TrainingJobs:
             marker.write_text(marker_payload, encoding="utf-8")
         except OSError:
             return False
-        updated = dict(job)
-        updated["cancel_requested"] = True
-        updated["cancel_requested_at"] = _now()
-        try:
-            self._persist(updated)
-        except OSError:
-            # The marker is the real transport; the owner will still cancel.
-            pass
+        # The marker is the only follower-side state: never rewrite the job
+        # JSON here. Persisting the stale snapshot read before the marker write
+        # would clobber a terminal result published by the owner in that window
+        # with a false "running" job (visible again after a restart).
+        # cancel_requested stays visible through the marker overlay in read
+        # views until the owner's watchdog persists its acknowledgement.
 
         # The owner may have completed between the reconcile and the marker.
         final = self._load(run_id)

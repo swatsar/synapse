@@ -108,7 +108,31 @@ def test_router_route_explicit_override(client):
     assert decision["provider"] == "openai"
 
 
-def test_router_execute_endpoint(client):
+def test_router_execute_endpoint(client, monkeypatch):
+    # Controlled local adapter: no external provider key or network is needed.
+    # The invocation gate, manifest and capability checks stay real.
+    class LocalAdapter:
+        def route(self, *_args, **_kwargs):
+            from types import SimpleNamespace
+
+            return SimpleNamespace(
+                cost_tier=SimpleNamespace(value="free"), to_dict=lambda: {}
+            )
+
+        async def execute(self, **_kwargs):
+            return {
+                "success": True,
+                "content": "local answer",
+                "model_used": "llama3.2",
+                "provider_used": "ollama",
+                "route_decision": {"model": "llama3.2"},
+                "usage": {},
+                "attempts": [],
+                "protocol_version": "1.0",
+            }
+
+    service = client.app.state.container.invocation_service
+    monkeypatch.setattr(service, "omnirouter", LocalAdapter())
     response = client.post(
         "/api/v1/router/execute",
         json={"task": "Quick status test query"},

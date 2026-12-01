@@ -76,6 +76,10 @@ class LiteLLMProvider:
         except Exception as e:
             raise RuntimeError(f"LLM call failed ({self.model}): {e}") from e
 
+    async def complete(self, prompt: str, **kwargs) -> dict[str, Any]:
+        """Uniform provider-interface alias for :meth:`generate`."""
+        return await self.generate(prompt, **kwargs)
+
     async def embed(self, text: str) -> list[float]:
         """Generate embeddings via litellm.
 
@@ -160,6 +164,10 @@ class LLMRouter:
         if self._safe_provider_name and self._safe_provider_name in self._providers:
             return await self._providers[self._safe_provider_name].generate(prompt, **kwargs)
         raise last_error or RuntimeError("No available provider")
+
+    async def complete(self, prompt: str, **kwargs) -> dict[str, Any]:
+        """Uniform provider-interface alias for :meth:`generate`."""
+        return await self.generate(prompt, **kwargs)
 
     def create_prompt_envelope(self, prompt: str) -> dict[str, Any]:
         prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()

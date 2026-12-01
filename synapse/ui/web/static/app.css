@@ -316,8 +316,8 @@ input:disabled, select:disabled, textarea:disabled { opacity: .55; }
 }
 @media (max-width: 760px) {
   .app-shell { display: block; }
-  .sidebar { position: fixed; inset: 0 auto 0 0; width: 272px; transform: translateX(-100%); transition: transform .2s ease; box-shadow: 20px 0 50px #00000055; }
-  .sidebar.open { transform: translateX(0); }
+  .sidebar { position: fixed; inset: 0 auto 0 0; width: 272px; transform: translateX(-100%); transition: transform .2s ease; box-shadow: 20px 0 50px #00000055; visibility: hidden; }
+  .sidebar.open { transform: translateX(0); visibility: visible; }
   .sidebar.open + .sidebar-scrim { display: block; position: fixed; inset: 0; z-index: 15; background: #00000088; border: 0; }
   .sidebar-close, .mobile-only { display: inline-flex; }
   .brand { padding-bottom: 17px; }
@@ -649,3 +649,98 @@ input:disabled, select:disabled, textarea:disabled { opacity: .55; }
 .growth-graph .graph-edge.myelinated { filter:drop-shadow(0 0 2px rgba(126,226,184,.55)); }
 .growth-graph .graph-node { stroke:rgba(10,12,18,.65);stroke-width:1; }
 .ui-f67b86e0 { display:flex;flex-direction:column;gap:8px; }
+
+/* ==========================================================================
+   Synapse Dashboard only. Scoped under body.dashboard so secondary pages keep
+   the shared app.css rendering untouched. Served as a real stylesheet because
+   the dashboard response is delivered with CSP style-src 'self'.
+   ========================================================================== */
+body.dashboard { color-scheme: light; color:var(--text);
+  --bg:#f7f4ef; --sidebar:#efeae2; --surface:#fffdfa; --raised:#f3ede5;
+  --hover:#eae2d8; --border:#ddd3c5; --border-soft:#e9e1d7;
+  --text:#2e2924; --secondary:#514940; --muted:#6d6257; --text-muted:#6d6257;
+  --accent:#9c5b3c; --accent-bright:#7c4328; --accent-bg:#f3e3d8;
+  --success:#3e7b58; --success-bg:#e4f0e7; --warning:#946b1e; --warning-bg:#f7eed6;
+  --danger:#a63f45; --danger-bg:#f6e3e3; --info:#3d6d92; }
+body.dashboard .app-shell { position:relative; grid-template-columns:264px minmax(0,1fr) 0; }
+body.dashboard .sidebar { background:var(--sidebar); }
+body.dashboard .workspace { background:var(--bg); }
+body.dashboard .workspace-header { background:var(--surface); }
+body.dashboard .new-task { background:linear-gradient(180deg,#f7e7d9,#f1ded0); border-color:#dcc0aa; color:var(--accent-bright); }
+body.dashboard .new-task:hover { background:#fbeade; border-color:#c9a68c; }
+body.dashboard .new-task kbd { border-color:#dcc0aa; }
+body.dashboard .session-item.active { background:var(--accent-bg); color:var(--text); box-shadow:inset 2px 0 0 var(--accent); }
+body.dashboard .user-bubble { background:#f0e7de; border-color:#ddcbb9; color:var(--text); }
+body.dashboard .agent-avatar { background:var(--accent-bg); color:var(--accent-bright); border-color:#dfcbb9; }
+body.dashboard .task-progress { background:var(--surface); border-color:var(--border-soft); }
+body.dashboard .router-decision-card { background:var(--accent-bg); border-color:#e2c9b7; }
+body.dashboard .result-viewer { background:#fbf8f3; border-color:var(--border-soft); }
+body.dashboard .approval-card { background:#fbf3e5; border-color:#e3d1a8; }
+body.dashboard .stat-grade { background:var(--success-bg); }
+body.dashboard .finding-snippet, body.dashboard .log-box { background:#f8f5f0; color:var(--text); }
+body.dashboard .toast { background:var(--surface); border-color:var(--border); box-shadow:0 10px 32px #4a3a2c22; }
+body.dashboard .modal { background:var(--surface); border-color:var(--border); }
+body.dashboard .modal::backdrop { background:#2f2924a8; }
+body.dashboard .modal input { background:#fbf8f3; }
+/* Right inspector: optional, closed on load, overlay so the workspace never shifts. */
+body.dashboard .inspector { position:absolute; top:0; right:0; bottom:0; width:min(372px,94vw);
+  display:none; flex-direction:column; background:var(--surface); border-left:1px solid var(--border);
+  box-shadow:-16px 0 44px #3b2f231f; z-index:30; }
+body.dashboard .inspector:not([hidden]) { display:flex; }
+body.dashboard .inspector-header { background:var(--surface); flex:0 0 auto; }
+body.dashboard .inspector-tabs { flex:0 0 auto; }
+body.dashboard .inspector-content { min-width:0; }
+/* Conversation + substantial composer. */
+body.dashboard .conversation { max-width:900px; }
+body.dashboard .welcome { padding:20px 0 10px; }
+body.dashboard .welcome h2 { font-size:26px; }
+body.dashboard .welcome > p { font-size:13px; max-width:62ch; }
+body.dashboard .suggestions { grid-template-columns:repeat(2,minmax(0,1fr)); margin-top:20px; }
+body.dashboard .suggestion { background:var(--surface); border-color:var(--border-soft); }
+body.dashboard .suggestion:hover { background:var(--raised); border-color:#c9a68c; }
+body.dashboard .composer-area { background:linear-gradient(0deg,var(--bg) 82%,#f7f4ef00); padding:10px 26px 14px; }
+body.dashboard .composer { max-width:880px; padding:14px; }
+body.dashboard .composer > textarea { min-height:96px; max-height:220px; font-size:13.5px; }
+body.dashboard .composer-toolbar { flex-wrap:wrap; row-gap:8px; }
+body.dashboard .composer-model { font-size:10.5px; color:var(--muted); max-width:min(230px,46vw);
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+body.dashboard .model-select { background:var(--surface); border-color:var(--border); color:var(--secondary);
+  max-width:min(180px,40vw); font-size:10.5px; }
+body.dashboard .composer-state { font-size:10.5px; color:var(--muted); margin-right:auto; }
+body.dashboard .composer-state.active { color:var(--accent-bright); }
+body.dashboard .composer-state.error { color:var(--danger); }
+body.dashboard .send-button { width:auto; min-height:32px; padding:0 13px; gap:7px; font-size:12px; font-weight:600; flex:0 0 auto; }
+body.dashboard .send-button:not(:disabled), body.dashboard .send-button:not(:disabled) svg { color:#fffdfa; }
+body.dashboard .composer-blocked { max-width:880px; margin:0 auto 8px; color:var(--danger); font-size:11px; line-height:1.5; }
+/* Connection status is information; the action is a real labelled button. */
+body.dashboard .connection-action { display:flex; align-items:center; gap:7px; width:100%;
+  border:1px solid var(--border); border-radius:8px; background:var(--surface); color:var(--secondary);
+  padding:8px 9px; font-size:10.5px; cursor:pointer; text-align:left; margin-top:8px; }
+body.dashboard .connection-action:hover { background:var(--hover); color:var(--text); }
+body.dashboard .connection-action svg { width:12px; height:12px; margin-left:auto; color:var(--muted); }
+body.dashboard .connection-prompt { margin:7px 9px 0; color:var(--danger); font-size:10px; line-height:1.5; }
+body.dashboard .runtime-status { padding-bottom:0; }
+@media (max-width:1190px) { body.dashboard .app-shell { grid-template-columns:236px minmax(0,1fr) 0; } }
+@media (max-width:760px) {
+  body.dashboard .app-shell { display:block; }
+  body.dashboard .suggestions { grid-template-columns:1fr; }
+  body.dashboard .composer-area { padding:8px 12px 12px; }
+  body.dashboard .composer-model { max-width:52vw; }
+}
+@media (max-width:420px) {
+  body.dashboard .app-shell { display:block; }
+  body.dashboard .conversation { padding:18px 10px; }
+  body.dashboard .composer { padding:10px 9px 8px; }
+  body.dashboard .composer > textarea { min-height:84px; }
+  body.dashboard .composer-model { max-width:100%; }
+  body.dashboard .composer-state { flex-basis:100%; margin-right:0; }
+  body.dashboard .send-button { margin-left:auto; }
+  body.dashboard .welcome h2 { font-size:22px; }
+}
+@media (max-width:360px) {
+  body.dashboard .suggestions { grid-template-columns:1fr; }
+  body.dashboard .composer-model { font-size:9.5px; }
+  body.dashboard .composer-state { font-size:9.5px; }
+  body.dashboard .session-heading h1 { max-width:40vw; }
+}
+@media (prefers-reduced-motion:reduce) { body.dashboard *, body.dashboard *::before { animation-duration:.01ms !important; transition-duration:.01ms !important; } }

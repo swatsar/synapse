@@ -10,6 +10,7 @@ Specification: 3.4.1
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import Any, Optional
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -32,6 +33,8 @@ class ExecuteRequest(BaseModel):
     prompt: Optional[str] = Field(default=None, description="Specific prompt if different from task")
     requirements: Optional[dict[str, Any]] = Field(default=None, description="Routing constraints")
     parameters: Optional[dict[str, Any]] = Field(default=None, description="Model generation parameters (temperature, max_tokens, etc.)")
+    idempotency_key: Optional[str] = Field(default=None, max_length=200, description="Client retry key; replay is local and never re-calls the provider")
+    timeout_seconds: Optional[float] = Field(default=None, ge=1, le=300, description="Wall-clock deadline for this invocation")
     protocol_version: str = PROTOCOL_VERSION
 
 
@@ -87,12 +90,50 @@ async def route_task(request: Request, body: RouteRequest) -> dict[str, Any]:
 @router.post("/execute")
 async def execute_task(request: Request, body: ExecuteRequest) -> dict[str, Any]:
     """Route and execute completion through LiteLLM with automatic multi-tier fallback."""
-    r = _get_router(request)
-    params = body.parameters or {}
-    result = await r.execute(
-        task_description=body.task,
-        prompt=body.prompt,
-        requirements=body.requirements,
-        **params,
+    container = getattr(request.app.state, "container", None)
+    service = getattr(container, "invocation_service", None) if container is not None else getattr(request.app.state, "invocation_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Invocation service is not initialized")
+    from synapse.core.invocation import InvocationRequest, Principal
+    from synapse.security.principal import DEFAULT_OPERATOR_CAPABILITIES
+    from pathlib import Path
+    caps = tuple(getattr(request.app.state, "operator_capabilities", None) or DEFAULT_OPERATOR_CAPABILITIES)
+    principal = Principal(
+        principal_id="api-operator",
+        capabilities=caps,
+        workspace_root=getattr(service, "workspace_root", Path.cwd()),
+        authenticated=True,
     )
-    return result
+    deadline = (
+        datetime.now(UTC) + timedelta(seconds=body.timeout_seconds)
+        if body.timeout_seconds is not None
+        else None
+    )
+    invocation_request = InvocationRequest(
+        principal=principal,
+        action_type="llm",
+        action_name="route_execute",
+        params={
+            "task": body.task,
+            "prompt": body.prompt,
+            "requirements": body.requirements,
+            "parameters": body.parameters or {},
+        },
+        idempotency_key=body.idempotency_key,
+        deadline=deadline,
+    )
+    result = await service.invoke(invocation_request)
+    if result.status.value != "success":
+        raise HTTPException(
+            status_code=400 if result.status.value in {"denied", "conflict", "approval_required"} else 502,
+            detail=result.error or result.status.value,
+        )
+    payload = result.result if isinstance(result.result, dict) else {"result": result.result}
+    # Make a local replay distinguishable from a fresh provider call. A replay
+    # never reaches the handler, so no external request is repeated.
+    payload["invocation_receipt"] = {
+        **result.receipt,
+        "local_replay": bool(result.duplicate),
+        "external_provider_retried": False if result.duplicate else None,
+    }
+    return payload

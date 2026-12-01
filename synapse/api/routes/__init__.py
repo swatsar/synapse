@@ -8,6 +8,7 @@ from synapse.api.routes import (
     agents,
     growth,
     integrations,
+    model_governance,
     providers,
     replication,
     router,
@@ -32,3 +33,6 @@ api_router.include_router(growth.router, prefix="/growth", tags=["growth"])
 api_router.include_router(settings.router, prefix="/settings", tags=["settings"])
 api_router.include_router(router.router, prefix="/router", tags=["router"])
 api_router.include_router(tools_platform.router, prefix="/platform", tags=["platform"])
+api_router.include_router(
+    model_governance.router, prefix="/platform/models", tags=["model-governance"]
+)

@@ -61,8 +61,23 @@ def test_factory_reads_file_and_rejects_workspace_escape(configured_app):
         assert unknown_body.get("success") is False
 
 
-def test_approval_is_private_and_retries_with_server_authorization(configured_app):
+def test_routing_failure_fails_the_task_durably(configured_app, monkeypatch):
     client, _ = configured_app
+    monkeypatch.setenv("SYNAPSE_LOCAL_ONLY", "1")
+
+    response = client.post(
+        "/api/v1/tasks",
+        json={"task": "Read a file", "payload": {"model": "gpt-4o"}},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "failed"
+    assert "local-only" in (body.get("error") or "").lower()
+
+
+def test_approval_is_private_and_retries_with_server_authorization(configured_app):
+    client, root = configured_app
     runtime = client.app.state.orchestrator
 
     class HighRiskSkill:
@@ -93,6 +108,24 @@ def test_approval_is_private_and_retries_with_server_authorization(configured_ap
     retry = next(t for t in client.get("/api/v1/tasks").json()["tasks"] if t["id"] == approved.json()["execution_task_id"])
     assert retry["status"] == "failed", retry
     assert retry.get("error") is not None
+
+    # The approved high-risk cycle creates a checkpoint; it must be linked to
+    # the durable task/run and persisted where a restart can still find it.
+    checkpoint_id = (retry.get("result") or {}).get("checkpoint_id")
+    assert checkpoint_id, retry.get("result")
+    with sqlite3.connect(root / "workspace" / ".synapse" / "work.sqlite3") as connection:
+        linked = connection.execute(
+            "SELECT checkpoint_id FROM tasks WHERE id=?", (retry["id"],)
+        ).fetchone()
+    assert linked == (checkpoint_id,)
+    with sqlite3.connect(root / "workspace" / ".synapse" / "checkpoints.sqlite3") as connection:
+        stored = connection.execute(
+            "SELECT task_id, run_id FROM checkpoints WHERE checkpoint_id=?",
+            (checkpoint_id,),
+        ).fetchone()
+    assert stored is not None
+    assert stored[0] == retry["id"]
+    assert stored[1]
     assert client.post(f"/api/v1/approvals/{approval_id}/approve").status_code == 409
 
 
@@ -120,7 +153,9 @@ def test_agents_report_embedded_components(configured_app):
     response = client.get("/api/v1/agents/planner")
     assert response.status_code == 200
     assert response.json()["status"] == "embedded"
-    assert client.post("/api/v1/agents/planner/start").status_code == 501
+    started = client.post("/api/v1/agents/planner/start")
+    assert started.status_code == 403
+    assert started.json()["detail"]["requires_approval"] is True
 
 
 def test_websocket_rejects_missing_credentials_and_accepts_valid_json(monkeypatch):

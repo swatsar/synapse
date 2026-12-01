@@ -52,7 +52,9 @@ class TestArchitectureStructure:
             # Ecosystem
             "ecosystem", "capability",
             # Internal
-            "tests", "plugins", "work", "knowledge", "harnesses", "browser", "computer_use"
+            "tests", "plugins", "work", "knowledge", "harnesses", "browser", "computer_use",
+            # Durable spend control for gated LLM invocations
+            "budget"
         }
         
         synapse_dirs = set()

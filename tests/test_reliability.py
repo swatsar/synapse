@@ -43,3 +43,23 @@ class TestFaultTolerance:
 
         with pytest.raises(ValueError):
             await fail_func()
+
+
+@pytest.mark.asyncio
+async def test_fault_tolerance_restores_an_explicit_snapshot_before_reraising():
+    from synapse.reliability.fault_tolerance import FaultTolerance
+
+    state = {"value": 3}
+    rm = AsyncMock()
+    rm.rollback_to.return_value = {"value": 1}
+    restore = AsyncMock(side_effect=state.update)
+    guard = FaultTolerance(rm, snapshot_path="before.json", restore_state=restore)
+
+    @guard
+    async def fail():
+        raise ValueError("work failed")
+
+    with pytest.raises(ValueError, match="work failed"):
+        await fail()
+    rm.rollback_to.assert_awaited_once_with("before.json")
+    assert state == {"value": 1}

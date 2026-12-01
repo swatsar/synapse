@@ -22,7 +22,7 @@ from synapse.security.execution_guard import ExecutionGuard
 from synapse.skills.dynamic.registry import SkillRegistry
 from synapse.runtime.worker_backend import IsolatedWorkerBackend, is_docker_available
 from synapse.environment.docker_env import DockerEnv
-from synapse.api.invocation_service import InvocationService, InvocationContext
+from synapse.api.invocation_service import InvocationService
 from synapse.integrations.codex_engine import CodexEngine, FilePatch
 from synapse.security.audit_scanner import SecurityAuditor, Severity
 from synapse.harnesses.hallmark import HallmarkHarness, BenchmarkTask, BenchmarkCategory
@@ -105,48 +105,122 @@ async def test_a2_context_capabilities_cannot_bypass_restrictions():
 # A3: InvocationService Mediation & Approval Gate
 # -------------------------------------------------------------
 async def test_a3_invocation_service_enforces_approval_and_receipts(tmp_path):
-    """High-risk actions require explicit approval; successful actions generate receipts."""
-    service = InvocationService()
-    service.capability_manager.grant("system:action")
+    """High-risk actions require parameter-bound approval; success emits receipts."""
+    from synapse.api.workspace_store import WorkspaceStore
+    from synapse.core.invocation import (
+        ActionManifest,
+        ApprovalReference,
+        InvocationRequest,
+        Principal,
+        action_fingerprint,
+    )
+    from synapse.core.invocation_store import SqliteInvocationStore
+    from synapse.security.approval_authority import ApprovalAuthority
 
-    # 1. Unapproved high-risk invocation must be rejected
-    unapproved_ctx = InvocationContext(
-        identity="user_alice",
-        run_id="run_101",
-        approval_granted=False,
-        capabilities=["system:action"],
+    store = WorkspaceStore(tmp_path / "workspace.sqlite3")
+    approvals = ApprovalAuthority(store)
+    service = InvocationService(
+        capability_manager=None,
+        workspace_root=tmp_path,
+        store=SqliteInvocationStore(tmp_path / "invocations.sqlite3"),
+        approvals=approvals,
     )
-    res = await service.invoke(
-        action_type="system",
-        action_name="reboot",
-        handler=lambda: {"done": True},
-        context=unapproved_ctx,
-        required_capabilities=["system:action"],
-        risk_level=3,
-    )
-    assert res.success is False
-    assert res.requires_approval is True
-    assert "requires explicit human approval" in (res.error or "")
+    calls = {"count": 0}
 
-    # 2. Approved invocation succeeds and emits receipt
-    approved_ctx = InvocationContext(
-        identity="user_alice",
-        run_id="run_102",
-        approval_granted=True,
-        capabilities=["system:action"],
+    def handler(request):
+        calls["count"] += 1
+        return {"done": True}
+
+    service.register(
+        ActionManifest(
+            action_type="system",
+            action_name="reboot",
+            required_capabilities=("system:action",),
+            risk_level=3,
+            requires_approval=True,
+            idempotency_required=True,
+        ),
+        handler,
     )
-    res_ok = await service.invoke(
-        action_type="system",
-        action_name="reboot",
-        handler=lambda: {"done": True},
-        context=approved_ctx,
-        required_capabilities=["system:action"],
-        risk_level=3,
+    principal = Principal(
+        principal_id="user_alice",
+        capabilities=("system:action",),
+        workspace_root=tmp_path,
     )
-    assert res_ok.success is True
-    assert res_ok.receipt["run_id"] == "run_102"
-    assert res_ok.receipt["identity"] == "user_alice"
-    assert res_ok.receipt["action_name"] == "reboot"
+    params = {"target": "node-1"}
+
+    # 1. Unapproved high-risk invocation must be rejected before execution.
+    denied = await service.invoke(
+        InvocationRequest(
+            principal=principal,
+            action_type="system",
+            action_name="reboot",
+            params=params,
+            run_id="run_101",
+            idempotency_key="idem-101",
+        )
+    )
+    assert denied.success is False
+    assert denied.requires_approval is True
+    assert denied.result["approval_id"]
+    assert calls["count"] == 0
+
+    # 2. An approval bound to the exact parameters allows execution.
+    approval_id = denied.result["approval_id"]
+    assert approvals.approve(approval_id) is not None
+    fingerprint = action_fingerprint("system", "reboot", params)
+    approved = await service.invoke(
+        InvocationRequest(
+            principal=principal,
+            action_type="system",
+            action_name="reboot",
+            params=params,
+            run_id="run_102",
+            idempotency_key="idem-102",
+            approval=ApprovalReference(approval_id=approval_id, fingerprint=fingerprint),
+        )
+    )
+    assert approved.success is True
+    assert approved.receipt["run_id"] == "run_102"
+    assert approved.receipt["identity"] == "user_alice"
+    assert approved.receipt["action_name"] == "reboot"
+    assert calls["count"] == 1
+
+    # 3. Replaying the same idempotency key must not execute again.
+    replay = await service.invoke(
+        InvocationRequest(
+            principal=principal,
+            action_type="system",
+            action_name="reboot",
+            params=params,
+            run_id="run_102",
+            idempotency_key="idem-102",
+            approval=ApprovalReference(approval_id=approval_id, fingerprint=fingerprint),
+        )
+    )
+    assert replay.success is True
+    assert replay.duplicate is True
+    assert calls["count"] == 1
+
+    # 4. A principal without the capability is denied without touching the executor.
+    nobody = Principal(
+        principal_id="user_bob",
+        capabilities=(),
+        workspace_root=tmp_path,
+    )
+    capability_denied = await service.invoke(
+        InvocationRequest(
+            principal=nobody,
+            action_type="system",
+            action_name="reboot",
+            params={"target": "node-2"},
+            idempotency_key="idem-103",
+        )
+    )
+    assert capability_denied.success is False
+    assert capability_denied.status.value == "denied"
+    assert "Missing capabilities" in (capability_denied.error or "")
+    assert calls["count"] == 1
 
 
 # -------------------------------------------------------------

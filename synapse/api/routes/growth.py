@@ -14,7 +14,15 @@ from typing import Any
 
 from fastapi import APIRouter, Query
 
+from synapse.api.invocation_service import get_invocation_service
+from synapse.core.invocation import (
+    ApprovalReference,
+    InvocationRequest,
+    InvocationStatus,
+    action_fingerprint,
+)
 from synapse.growth import get_autonomy_loop, get_growth_network
+from synapse.security.principal import operator_principal
 
 router = APIRouter()
 PROTOCOL_VERSION = "1.0"
@@ -30,6 +38,59 @@ def _network():
 
 def _autonomy():
     return get_autonomy_loop(_workspace(), growth_network=_network())
+
+
+async def _gated_growth_invoke(
+    action: str,
+    params: dict[str, Any] | None = None,
+    *,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    from fastapi import HTTPException
+
+    service = get_invocation_service()
+    payload = params or {}
+    approval = None
+    if approval_id:
+        approval = ApprovalReference(
+            approval_id=approval_id,
+            fingerprint=action_fingerprint("growth", action, payload),
+        )
+    result = await service.invoke(
+        InvocationRequest(
+            principal=operator_principal(
+                service.capability_manager,
+                workspace_root=service.workspace_root,
+                principal_id="api-operator",
+            ),
+            action_type="growth",
+            action_name=action,
+            params=payload,
+            idempotency_key=idempotency_key,
+            approval=approval,
+            resource_scope=("workspace",) if action in {"record", "autonomy_train"} else (),
+            workspace_id=str(service.workspace_root),
+        )
+    )
+    if not result.success:
+        detail = {
+            "status": result.status.value,
+            "error": result.error,
+            "requires_approval": bool(result.requires_approval),
+            "invocation_receipt": result.receipt,
+        }
+        if result.status is InvocationStatus.APPROVAL_REQUIRED:
+            detail.update(result.result or {})
+        code = (
+            403
+            if result.status in (InvocationStatus.DENIED, InvocationStatus.APPROVAL_REQUIRED)
+            else 404 if result.status is InvocationStatus.NOT_FOUND
+            else 409 if result.status is InvocationStatus.CONFLICT
+            else 502
+        )
+        raise HTTPException(status_code=code, detail=detail)
+    return {**(result.result or {}), "invocation_receipt": result.receipt}
 
 
 def _self_development() -> dict[str, Any]:
@@ -178,12 +239,7 @@ async def growth_suggest(
 @router.post("/consolidate")
 async def growth_consolidate() -> dict[str, Any]:
     """Run one sleep-like consolidation pass (decay, prune, summarise)."""
-    summary = _network().consolidate()
-    return {
-        "consolidated": True,
-        "summary": summary,
-        "protocol_version": PROTOCOL_VERSION,
-    }
+    return await _gated_growth_invoke("consolidate")
 
 
 @router.post("/record")
@@ -197,17 +253,17 @@ async def growth_record(payload: dict[str, Any]) -> dict[str, Any]:
             "error": "task and skill are required",
             "protocol_version": PROTOCOL_VERSION,
         }
-    result = _network().record_execution(
-        task=task,
-        skill=skill,
-        provider=payload.get("provider"),
-        model=payload.get("model"),
-        success=bool(payload.get("success", True)),
-        error=payload.get("error"),
-        latency_ms=payload.get("latency_ms"),
-        session_id=payload.get("session_id"),
-    )
-    return {**result, "protocol_version": PROTOCOL_VERSION}
+    params = {
+        "task": task,
+        "skill": skill,
+        "provider": payload.get("provider"),
+        "model": payload.get("model"),
+        "success": bool(payload.get("success", True)),
+        "error": payload.get("error"),
+        "latency_ms": payload.get("latency_ms"),
+        "session_id": payload.get("session_id"),
+    }
+    return await _gated_growth_invoke("record", params)
 
 
 @router.get("/autonomy")
@@ -219,66 +275,34 @@ async def growth_autonomy() -> dict[str, Any]:
 @router.post("/autonomy/pause")
 async def growth_autonomy_pause() -> dict[str, Any]:
     """Stop consolidation and automatic training until explicitly resumed."""
-    loop = _autonomy()
-    return {"status": loop.pause(), "protocol_version": PROTOCOL_VERSION}
+    return await _gated_growth_invoke("autonomy_pause")
 
 
 @router.post("/autonomy/resume")
 async def growth_autonomy_resume() -> dict[str, Any]:
-    loop = _autonomy()
-    return {"status": loop.resume(), "protocol_version": PROTOCOL_VERSION}
+    return await _gated_growth_invoke("autonomy_resume")
 
 
 @router.post("/autonomy/tick")
 async def growth_autonomy_tick() -> dict[str, Any]:
     """Run one self-development cycle immediately (consolidate, maybe train)."""
-    loop = _autonomy()
-    cycle = await loop.tick()
-    return {
-        "cycle": cycle,
-        "status": loop.status(),
-        "protocol_version": PROTOCOL_VERSION,
-    }
+    return await _gated_growth_invoke("autonomy_tick")
 
 
 @router.post("/autonomy/train")
 async def growth_autonomy_train(
     force: bool = Query(default=False),
 ) -> dict[str, Any]:
-    """Run one gated LoRA training attempt immediately.
-
-    ``force`` bypasses the cooldown and the pause switch (an explicit operator
-    action); the verified-record threshold and the promotion gate still apply,
-    so this cannot train on unverified data or keep a worse adapter.
-    """
-    loop = _autonomy()
-    outcome = await loop.train_now(force=force)
-    return {
-        **outcome,
-        "status": loop.status(),
-        "protocol_version": PROTOCOL_VERSION,
-    }
+    """Run one gated LoRA training attempt immediately."""
+    return await _gated_growth_invoke("autonomy_train", {"force": force})
 
 
 @router.post("/autonomy/self-study")
 async def growth_autonomy_self_study(
     max_records: int = Query(default=8, ge=1, le=64),
 ) -> dict[str, Any]:
-    """Add grounded training experience from project documentation.
-
-    Extracted facts are re-verified against the source file. This endpoint is
-    the manual counterpart of the autonomous self-study step; it never calls a
-    model and never creates unverified samples.
-    """
-    loop = _autonomy()
-    result = await asyncio.to_thread(
-        loop.self_study_now, max_records=max_records,
-    )
-    return {
-        **result,
-        "status": loop.status(),
-        "protocol_version": PROTOCOL_VERSION,
-    }
+    """Add grounded training experience from project documentation."""
+    return await _gated_growth_invoke("autonomy_self_study", {"max_records": max_records})
 
 
 __all__ = ["router"]

@@ -9,7 +9,7 @@
   <script src="/static/app.js" defer></script>
   <script src="/static/dashboard.js" defer></script>
 </head>
-<body>
+<body class="dashboard">
   <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 15a3 3 0 0 1-3 3H8l-5 3V7a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3Z"/></symbol>
@@ -47,18 +47,20 @@
         <a class="sidebar-link" href="/agents"><span class="nav-dot blue"></span>Компоненты<svg><use href="#i-chevron"/></svg></a>
         <a class="sidebar-link" href="/settings"><svg><use href="#i-sliders"/></svg>Настройки<svg><use href="#i-chevron"/></svg></a>
         <div class="runtime-status"><span class="status-dot" id="connection-dot"></span><span id="connection-label">Проверка подключения</span><span class="runtime-version">3.4.1</span></div>
+        <button class="connection-action" id="connection-action" type="button" hidden><svg aria-hidden="true"><use href="#i-sliders"/></svg>Ввести ключ доступа</button>
+        <p class="connection-prompt" id="connection-prompt" role="status" hidden>Этот сервер требует ключ доступа. Его предоставит администратор сервера.</p>
       </div>
     </aside>
     <button class="sidebar-scrim" id="sidebar-scrim" type="button" aria-label="Закрыть меню"></button>
 
     <main class="workspace">
       <header class="workspace-header">
-        <button class="icon-button mobile-only" id="open-sidebar" type="button" aria-label="Открыть меню"><svg><use href="#i-menu"/></svg></button>
+        <button class="icon-button mobile-only" id="open-sidebar" type="button" aria-label="Открыть меню" aria-controls="sidebar" aria-expanded="false"><svg><use href="#i-menu"/></svg></button>
         <div class="session-heading"><div class="eyebrow">РАБОЧЕЕ ПРОСТРАНСТВО</div><h1 id="session-title">Новая задача</h1></div>
         <div class="header-actions">
           <span class="local-badge"><span class="status-dot"></span>Локально</span>
           <button class="icon-button" id="rename-session" type="button" aria-label="Переименовать сессию" title="Переименовать сессию" hidden><svg><use href="#i-more"/></svg></button>
-          <button class="icon-button" id="toggle-inspector" type="button" aria-label="Показать детали выполнения" aria-expanded="true" title="Детали выполнения"><svg><use href="#i-panels"/></svg></button>
+          <button class="icon-button" id="toggle-inspector" type="button" aria-label="Показать детали выполнения" aria-expanded="false" title="Показать детали выполнения"><svg><use href="#i-panels"/></svg></button>
         </div>
       </header>
 
@@ -66,51 +68,44 @@
         <div class="conversation" id="conversation" aria-live="polite">
           <section class="welcome" id="welcome">
             <div class="welcome-symbol" aria-hidden="true"><span class="brand-mark large"><span></span><span></span><span></span><span></span></span></div>
-            <div class="eyebrow accent">ЛОКАЛЬНЫЙ АГЕНТ · РЕАЛЬНОЕ ВЫПОЛНЕНИЕ</div>
-            <h2>Что нужно сделать?</h2>
-            <p>Опишите задачу. Synapse построит план, проверит разрешения<br class="desktop-break"> и покажет каждый этап выполнения.</p>
+            <div class="eyebrow accent">ЛОКАЛЬНОЕ РАБОЧЕЕ ПРОСТРАНСТВО</div>
+            <h2>Чем займёмся?</h2>
+            <p>Опишите задачу текстом — Synapse составит план, покажет этапы и честно сообщит о результате. Всё выполняется локально.</p>
             <div class="suggestions">
-              <button class="suggestion" type="button" data-prompt="Read a file"><svg><use href="#i-file"/></svg><span><strong>Прочитать файл</strong><small>Просмотреть содержимое из workspace</small></span><svg class="suggestion-arrow"><use href="#i-arrow"/></svg></button>
-              <button class="suggestion" type="button" data-prompt="Изучи приложение и рабочую среду в режиме read-only, проведи аудит и составь отчёт с фактами, найденными файлами и ограничениями проверки."><svg><use href="#i-search"/></svg><span><strong>Изучить приложение</strong><small>Read-only аудит workspace с фактическим отчётом</small></span><svg class="suggestion-arrow"><use href="#i-arrow"/></svg></button>
-              <button class="suggestion" type="button" data-prompt="Обучи себя русскому языку: запусти цикл обучения с проверкой качества."><svg><use href="#i-retry"/></svg><span><strong>Научить модель</strong><small>Цикл обучения LoRA до улучшения holdout-метрики</small></span><svg class="suggestion-arrow"><use href="#i-arrow"/></svg></button>
-              <button class="suggestion" type="button" data-prompt="Подключи Claude Code и передай ему задачу: изучи структуру проекта и предложи улучшения."><svg><use href="#i-panels"/></svg><span><strong>Внешний агент</strong><small>Делегировать задачу Claude Code / Codex</small></span><svg class="suggestion-arrow"><use href="#i-arrow"/></svg></button>
+              <button class="suggestion" type="button" data-prompt="Кратко объясни, как устроено это рабочее пространство."><svg><use href="#i-search"/></svg><span><strong>Объясни устройство</strong><small>Короткий ответ по существу</small></span><svg class="suggestion-arrow"><use href="#i-arrow"/></svg></button>
+              <button class="suggestion" type="button" data-prompt="Перечисли файлы в рабочей папке, которые относятся к настройкам."><svg><use href="#i-file"/></svg><span><strong>Найди конфигурацию</strong><small>Только чтение доступных файлов</small></span><svg class="suggestion-arrow"><use href="#i-arrow"/></svg></button>
             </div>
-            <div class="capability-note"><svg><use href="#i-chevron"/></svg>Команды чата: <code>/goal</code> · <code>/agents</code> · <code>/agent</code> · <code>/train</code> · <code>/memory</code> · <code>/skills</code> · <code>/bench</code> · <code>/audit</code></div>
-            <div class="capability-note"><svg><use href="#i-shield"/></svg>Файловый доступ ограничен рабочей папкой. Опасные действия требуют подтверждения.</div>
+            <div class="capability-note"><svg><use href="#i-shield"/></svg>Доступ к файлам ограничен рабочей папкой. Дополнительные возможности — в разделе «Детали».</div>
           </section>
           <div id="messages"></div>
         </div>
       </div>
 
       <footer class="composer-area">
+        <p class="composer-blocked" id="composer-blocked" role="status" hidden></p>
         <form id="task-form" class="composer">
-          <div class="file-context" id="file-context" hidden><svg><use href="#i-file"/></svg><span id="file-context-name"></span><button class="icon-button" id="clear-file" type="button" aria-label="Убрать файл"><svg><use href="#i-close"/></svg></button></div>
           <label class="sr-only" for="task">Описание задачи</label>
-          <textarea id="task" rows="1" required maxlength="20000" placeholder="Опишите задачу для Synapse…"></textarea>
+          <textarea id="task" rows="3" required maxlength="20000" placeholder="Опишите задачу для Synapse…"></textarea>
           <div class="composer-toolbar">
-            <div class="composer-tools">
-              <button class="tool-button" id="choose-file" type="button"><svg><use href="#i-plus"/></svg>Файл</button>
-              <select class="model-select" id="model-select" title="Выбор модели и роутера">
-                <option value="auto">⚡ OmniRouter (Автовыбор)</option>
-                <optgroup label="Внешние агенты" id="agent-options-group">
-                  <option value="agent:codex">Codex CLI (агент)</option>
-                  <option value="agent:claude_code">Claude Code CLI (агент)</option>
-                </optgroup>
-              </select>
-              <button class="mode-button" id="mode-button" type="button" aria-expanded="false"><span class="mode-dot"></span><span id="mode-label">Автономный</span><svg><use href="#i-chevron"/></svg></button>
-              <span class="workspace-label" id="workspace-label" title="">workspace</span>
-            </div>
-            <button class="send-button" id="send-task" type="submit" aria-label="Запустить задачу"><svg><use href="#i-arrow"/></svg></button>
+            <span class="composer-model" id="composer-model" title="Текущая модель">Модель: автовыбор</span>
+            <label class="sr-only" for="model-select">Модель для задачи</label>
+            <select class="model-select" id="model-select" title="Сменить модель" aria-label="Модель для задачи"><option value="auto">⚡ Автовыбор</option></select>
+            <span class="composer-state" id="composer-state" role="status">Готово к задаче</span>
+            <button class="send-button" id="send-task" type="submit" aria-label="Отправить задачу"><svg><use href="#i-arrow"/></svg><span id="send-label">Отправить</span></button>
           </div>
-          <details class="advanced-payload" id="advanced-payload"><summary>Дополнительные параметры JSON</summary><textarea id="payload" aria-label="Параметры JSON" placeholder='{"path": "README.md"}'></textarea></details>
         </form>
-        <div class="composer-hint"><span><kbd>Enter</kbd> отправить · <kbd>Shift Enter</kbd> новая строка</span><span>Результат основан на фактическом выполнении</span></div>
+        <label class="sr-only" for="external-agent-select">Агент для задачи</label>
+        <select class="model-select" id="external-agent-select">
+          <option value="auto">Внешний агент…</option>
+          <optgroup label="Внешние агенты" id="agent-options-group"></optgroup>
+        </select>
+        <div class="composer-hint"><span><kbd>Enter</kbd> отправить · <kbd>Shift Enter</kbd> новая строка</span><span>Ответ основан на фактическом выполнении</span></div>
       </footer>
     </main>
 
-    <aside class="inspector" id="inspector" aria-label="Детали выполнения">
+    <aside class="inspector" id="inspector" aria-label="Детали выполнения" hidden>
       <header class="inspector-header"><div><div class="eyebrow">НАБЛЮДЕНИЕ</div><h2>Выполнение</h2></div><button class="icon-button" id="close-inspector" type="button" aria-label="Скрыть детали"><svg><use href="#i-close"/></svg></button></header>
-      <div class="inspector-tabs" role="tablist" aria-label="Разделы деталей"><button class="active" id="tab-run" type="button" role="tab" aria-selected="true" data-tab="run">Задача</button><button id="tab-approvals" type="button" role="tab" aria-selected="false" data-tab="approvals">Подтверждения<span class="tab-count" id="approval-count" hidden>0</span></button><button id="tab-security" type="button" role="tab" aria-selected="false" data-tab="security">Аудит</button><button id="tab-memory" type="button" role="tab" aria-selected="false" data-tab="memory">Память</button><button id="tab-benchmarks" type="button" role="tab" aria-selected="false" data-tab="benchmarks">Тесты</button><button id="tab-evolution" type="button" role="tab" aria-selected="false" data-tab="evolution">Обучение</button><button id="tab-computer" type="button" role="tab" aria-selected="false" data-tab="computer">Компьютер</button><button id="tab-router" type="button" role="tab" aria-selected="false" data-tab="router">Роутер</button><button id="tab-skills" type="button" role="tab" aria-selected="false" data-tab="skills">Навыки</button><button id="tab-session" type="button" role="tab" aria-selected="false" data-tab="session">Сессия</button></div>
+      <div class="inspector-tabs" role="tablist" aria-label="Разделы деталей"><button class="active" id="tab-run" type="button" role="tab" aria-selected="true" data-tab="run">Задача</button><button id="tab-profile" type="button" role="tab" aria-selected="false" data-tab="profile">Мой профиль</button><button id="tab-goals" type="button" role="tab" aria-selected="false" data-tab="goals">Мои цели</button><button id="tab-approvals" type="button" role="tab" aria-selected="false" data-tab="approvals">Подтверждения<span class="tab-count" id="approval-count" hidden>0</span></button><button id="tab-security" type="button" role="tab" aria-selected="false" data-tab="security">Аудит</button><button id="tab-memory" type="button" role="tab" aria-selected="false" data-tab="memory">Память</button><button id="tab-benchmarks" type="button" role="tab" aria-selected="false" data-tab="benchmarks">Тесты</button><button id="tab-evolution" type="button" role="tab" aria-selected="false" data-tab="evolution">Обучение</button><button id="tab-computer" type="button" role="tab" aria-selected="false" data-tab="computer">Компьютер</button><button id="tab-router" type="button" role="tab" aria-selected="false" data-tab="router">Роутер</button><button id="tab-skills" type="button" role="tab" aria-selected="false" data-tab="skills">Навыки</button><button id="tab-session" type="button" role="tab" aria-selected="false" data-tab="session">Сессия</button></div>
       <div class="inspector-content" id="inspector-run" role="tabpanel">
         <div class="empty-inspector" id="run-empty"><span class="empty-orbit"><svg><use href="#i-panels"/></svg></span><h3>Здесь появится процесс</h3><p>Выберите задачу в диалоге, чтобы увидеть план, этапы и результат.</p></div>
         <div id="run-details" hidden>
@@ -118,9 +113,9 @@
           <div class="router-decision-card" id="router-decision" hidden>
             <div class="router-badge-row">
               <span class="router-brand">⚡ OmniRouter</span>
-              <span class="model-badge" id="router-model">claude-sonnet-5-5</span>
-              <span class="domain-badge" id="router-domain">coding</span>
-              <span class="cost-badge" id="router-cost">$$</span>
+              <span class="model-badge" id="router-model">—</span>
+              <span class="domain-badge" id="router-domain">—</span>
+              <span class="cost-badge" id="router-cost">—</span>
             </div>
             <p class="router-reason" id="router-reason"></p>
           </div>
@@ -130,22 +125,57 @@
           <button class="secondary full-width" id="retry-task" type="button"><svg><use href="#i-retry"/></svg>Повторить задачу</button>
         </div>
       </div>
+      <div class="inspector-content" id="inspector-profile" role="tabpanel" hidden>
+        <p class="panel-description">Профиль владельца. Изменения сохраняются на этом компьютере и не расширяют разрешения.</p>
+        <div class="form-group"><label for="pf-display-name">Имя</label><input id="pf-display-name" class="small-input" type="text"></div>
+        <div class="form-group"><label for="pf-language">Предпочтительный язык</label><input id="pf-language" class="small-input" type="text" placeholder="ru"></div>
+        <div class="form-group"><label for="pf-style">Стиль общения</label><input id="pf-style" class="small-input" type="text" placeholder="кратко и по делу"></div>
+        <div class="form-group"><label for="pf-instructions">Мои инструкции</label><textarea id="pf-instructions" rows="3" class="small-input"></textarea></div>
+        <div class="form-group"><label for="pf-interests">Интересы</label><input id="pf-interests" class="small-input" type="text"></div>
+        <div class="form-group"><label for="pf-projects">Текущие проекты (через запятую)</label><input id="pf-projects" class="small-input" type="text"></div>
+        <div class="form-group"><label for="pf-models">Предпочтительные модели (через запятую)</label><input id="pf-models" class="small-input" type="text"></div>
+        <div class="form-group"><label for="pf-autonomy">Автономность</label><select id="pf-autonomy" class="small-input"><option value="supervised">Под наблюдением</option><option value="limited">Ограниченная</option><option value="assisted">Помощник</option></select></div>
+        <div id="pf-allowed-tools" class="metadata-list"></div>
+        <button class="primary full-width" id="pf-save" type="button">Сохранить профиль</button>
+        <pre id="pf-status" class="result-viewer" hidden></pre>
+      </div>
+      <div class="inspector-content" id="inspector-goals" role="tabpanel" hidden>
+        <p class="panel-description">Долгосрочные цели и их реальное исполнение.</p>
+        <details class="advanced-payload"><summary>+ Новая цель</summary>
+          <div class="form-group"><label for="goal-description">Что хотите получить</label><input id="goal-description" class="small-input" type="text"></div>
+          <div class="form-group"><label for="goal-outcome">Критерий результата</label><input id="goal-outcome" class="small-input" type="text"></div>
+          <div class="form-group"><label for="goal-criteria">Критерии приёмки (через запятую)</label><input id="goal-criteria" class="small-input" type="text"></div>
+          <button class="primary full-width small-button" id="goal-create" type="button">Создать цель</button>
+        </details>
+        <div id="goals-list" class="memory-list"></div>
+        <div id="goal-detail" class="result-viewer" hidden></div>
+      </div>
       <div class="inspector-content" id="inspector-approvals" role="tabpanel" hidden><p class="panel-description">Действия с уровнем риска 3–5 не запускаются без вашего решения.</p><div id="approvals"></div></div>
       <div class="inspector-content" id="inspector-security" role="tabpanel" hidden>
         <p class="panel-description">Cloudflare Security Audit: статический анализ кода, поиск секретов и уязвимостей.</p>
         <button class="primary full-width" id="run-security-scan-btn" type="button"><svg><use href="#i-shield"/></svg> Запустить аудит безопасности</button>
         <div id="security-report-card" hidden class="ui-88b9d5c6">
           <div class="stat-summary-card">
-            <div class="stat-grade" id="sec-grade">A+</div>
+            <div class="stat-grade" id="sec-grade">—</div>
             <div class="stat-info">
-              <div>Оценка безопасности: <strong id="sec-score">100/100</strong></div>
-              <small>Проверено файлов: <span id="sec-files">0</span> · Находок: <span id="sec-total">0</span></small>
+              <div>Оценка безопасности: <strong id="sec-score">—</strong></div>
+              <small>Проверено файлов: <span id="sec-files">—</span> · Находок: <span id="sec-total">—</span></small>
             </div>
           </div>
           <div id="security-findings-list" class="findings-list"></div>
         </div>
       </div>
       <div class="inspector-content" id="inspector-memory" role="tabpanel" hidden>
+        <p class="panel-description">Личная память: то, что вы явно сохранили или подтвердили. Источник и версия каждой записи видны рядом.</p>
+        <div class="memory-search-row"><input type="search" id="pm-search" placeholder="Поиск по личной памяти..." class="small-input"><button class="secondary small-button" id="pm-search-btn" type="button">Найти</button></div>
+        <details class="advanced-payload"><summary>+ Запомнить</summary>
+          <div class="form-group"><textarea id="pm-content" rows="2" class="small-input" placeholder="Что запомнить..."></textarea></div>
+          <div class="form-group"><select id="pm-type" class="small-input"><option value="user_profile">Обо мне</option><option value="project">Проект</option><option value="goal">Цель</option><option value="semantic">Знание</option></select></div>
+          <button class="primary full-width small-button" id="pm-save" type="button">Запомнить</button>
+        </details>
+        <div id="pm-list" class="memory-list"></div>
+        <div class="memory-search-row"><button class="secondary small-button" id="pm-export" type="button">Экспортировать мою память</button></div>
+        <div class="section-divider"></div>
         <p class="panel-description">Долговременная память агента: правила проекта, факты, обратная связь и опыт.</p>
         <div class="memory-search-row">
           <input type="search" id="memory-search-input" placeholder="Поиск по памяти..." class="small-input">
@@ -172,10 +202,10 @@
         <button class="primary full-width" id="run-benchmarks-btn" type="button"><svg><use href="#i-refresh"/></svg> Запустить Hallmark бенчмарк</button>
         <div id="benchmark-results-container" hidden class="ui-88b9d5c6">
           <div class="stat-summary-card">
-            <div class="stat-grade" id="bench-grade">A+</div>
+            <div class="stat-grade" id="bench-grade">—</div>
             <div class="stat-info">
-              <div>Успешность: <strong id="bench-pass-rate">100%</strong></div>
-              <small>Пройдено: <span id="bench-passed">4</span> из <span id="bench-total">4</span> тестов</small>
+              <div>Успешность: <strong id="bench-pass-rate">—</strong></div>
+              <small>Пройдено: <span id="bench-passed">—</span> из <span id="bench-total">—</span> тестов</small>
             </div>
           </div>
           <div id="benchmark-tasks-list" class="tasks-summary-list"></div>
@@ -183,6 +213,55 @@
       </div>
       <div class="inspector-content" id="inspector-evolution" role="tabpanel" hidden>
         <p class="panel-description">Саморазвитие и локальный fine-tuning: траектории, экспорт датасетов и обучение локальной модели. OpenCode — учителя, локальные веса — исполнение.</p>
+        <div class="section-divider"></div>
+        <h3>Автономное обучение по заданию</h3>
+        <div class="form-group ui-f67b86e0">
+          <input type="text" id="lg-request" placeholder="Например: изучи математику за 5 класс, начни с дробей" class="ui-7623f055">
+          <button class="primary small-button" id="lg-create-btn" type="button">Создать цель обучения</button>
+        </div>
+        <div class="form-group ui-f67b86e0">
+          <input type="text" id="lg-goal-id" placeholder="ID учебной цели" class="ui-7623f055">
+          <button class="secondary small-button" id="lg-plan-btn" type="button">План</button>
+          <button class="secondary small-button" id="lg-sources-btn" type="button">Официальный источник</button>
+          <button class="secondary small-button" id="lg-pdf-btn" type="button">PDF программа</button>
+          <button class="secondary small-button" id="lg-corpus-btn" type="button">Корпус</button>
+        </div>
+        <div class="form-group ui-f67b86e0">
+          <input type="text" id="lg-base-model" placeholder="Локальная базовая модель" class="ui-7623f055">
+          <button class="primary small-button" id="lg-train-btn" type="button">Обучить</button>
+          <button class="secondary small-button" id="lg-status-btn" type="button">Статус</button>
+          <button class="secondary small-button" id="lg-upgrade-btn" type="button">Предложить обновление модели</button>
+          <button class="secondary small-button" id="lg-error-report-btn" type="button">Отчёт по проверке ошибок</button>
+          <button class="secondary small-button" id="lg-p115-report-btn" type="button">Диагностика P1.15</button>
+          <button class="secondary small-button" id="lg-p116-report-btn" type="button">Диагностика P1.16</button>
+          <button class="secondary small-button" id="lg-p117-report-btn" type="button">Независимый экзамен P1.17</button>
+          <button class="secondary small-button" id="lg-p118-report-btn" type="button">Калибровка P1.18</button>
+          <button class="secondary small-button" id="lg-p119-report-btn" type="button">Калибровка P1.19</button>
+          <button class="secondary small-button" id="lg-p120-report-btn" type="button">Устойчивость порога P1.20</button>
+        </div>
+        <pre id="lg-result" class="result-viewer" hidden></pre>
+        <div class="section-divider"></div>
+        <div class="section-divider"></div>
+        <h3>Обучение моего Synapse</h3>
+        <p class="panel-description">Три разных уровня: память — мгновенно, навык — проверяемый workflow, модель — реальное обновление весов LoRA.</p>
+        <div class="form-group ui-f67b86e0">
+          <input type="text" id="pl-memory-text" placeholder="Что запомнить (например: Python → type hints + pytest)" class="ui-7623f055">
+          <button class="secondary small-button" id="pl-memory-btn" type="button">Запомнить</button>
+        </div>
+        <div class="form-group ui-f67b86e0">
+          <input type="text" id="pl-context-query" placeholder="Запрос для проверки контекста" class="ui-7623f055">
+          <button class="secondary small-button" id="pl-context-btn" type="button">Показать контекст</button>
+        </div>
+        <div class="form-group ui-f67b86e0">
+          <input type="text" id="pl-base-model" placeholder="Путь к базовой модели" class="ui-7623f055">
+          <button class="primary small-button" id="pl-train-btn" type="button">Дообучить адаптер</button>
+        </div>
+        <div class="form-group ui-f67b86e0">
+          <button class="secondary small-button" id="pl-datasets-btn" type="button">Мои dataset-ы</button>
+          <button class="secondary small-button" id="pl-adapters-btn" type="button">Мои адаптеры</button>
+        </div>
+        <pre id="pl-result" class="result-viewer" hidden></pre>
+        <div class="section-divider"></div>
         <div class="stat-summary-card">
           <div class="stat-grade" id="evo-count">0</div>
           <div class="stat-info">
@@ -266,6 +345,51 @@
         <div id="trajectories-list" class="memory-list ui-d8a81eac"></div>
       </div>
       <div class="inspector-content" id="inspector-computer" role="tabpanel" hidden>
+        <p class="panel-description">Мой компьютер: безопасная диагностика без доступа к файлам, переменным окружения и процессам.</p>
+        <button class="primary full-width" id="computer-inspect-btn" type="button">Проверить состояние компьютера</button>
+        <pre id="computer-inspect-result" class="result-viewer" hidden></pre>
+        <div class="section-divider"></div>
+        <p class="panel-description">Анализ проекта: только внутри разрешённого workspace. Результат сохраняется в память с происхождением и создаёт цель с этапами.</p>
+        <div class="form-group ui-f67b86e0">
+          <input type="text" id="project-path-input" placeholder="Папка проекта внутри workspace (необязательно)" class="ui-7623f055">
+          <button class="primary small-button" id="project-analyze-btn" type="button">Изучить проект</button>
+        </div>
+        <pre id="project-analyze-result" class="result-viewer" hidden></pre>
+        <div id="project-analysis-details" hidden>
+          <div class="section-divider"></div>
+          <h3>Результат анализа</h3>
+          <div id="project-analysis-summary" class="memory-list"></div>
+          <div id="project-analysis-observations" class="memory-list"></div>
+          <div id="project-analysis-semantic" class="memory-list"></div>
+        </div>
+        <div class="section-divider"></div>
+        <button class="secondary small-button" id="project-history-btn" type="button">История анализов</button>
+        <div id="project-analysis-history" class="memory-list"></div>
+        <div class="section-divider"></div>
+        <h3>Исправление проблемы</h3>
+        <div class="form-group ui-f67b86e0">
+          <input type="text" id="coding-analysis-input" placeholder="ID анализа проекта" class="ui-7623f055">
+          <button class="secondary small-button" id="coding-plan-btn" type="button">Подготовить исправление</button>
+        </div>
+        <div class="form-group ui-f67b86e0">
+          <input type="text" id="coding-task-input" placeholder="ID coding задачи" class="ui-7623f055">
+          <button class="secondary small-button" id="coding-propose-btn" type="button">Предложить patch</button>
+        </div>
+        <pre id="coding-diff" class="result-viewer" hidden></pre>
+        <div class="form-group ui-f67b86e0">
+          <button class="secondary small-button" id="coding-disposable-btn" type="button">Изолированная копия</button>
+          <button class="secondary small-button" id="coding-transfer-btn" type="button">Проверить перенос</button>
+        </div>
+        <div class="form-group ui-f67b86e0">
+          <input type="text" id="coding-approval-input" placeholder="approval_id после одобрения" class="ui-7623f055">
+          <button class="secondary small-button" id="coding-resume-btn" type="button">Продолжить после одобрения</button>
+        </div>
+        <div class="form-group ui-f67b86e0">
+          <button class="primary small-button" id="coding-tests-btn" type="button">Тесты (trusted-local)</button>
+          <button class="primary small-button" id="coding-verify-btn" type="button">Проверить исправление</button>
+        </div>
+        <pre id="coding-result" class="result-viewer" hidden></pre>
+        <div class="section-divider"></div>
         <p class="panel-description">Computer Use: Безопасное управление браузером с валидацией доменов и чекпоинтами.</p>
         <div class="form-group ui-f67b86e0">
           <div class="ui-1d8943fa">
@@ -294,6 +418,8 @@
         </div>
       </div>
       <div class="inspector-content" id="inspector-router" role="tabpanel" hidden>
+        <button class="secondary small-button" id="model-release-status-btn" type="button">Статус выпуска модели</button>
+        <pre id="model-release-status" class="result-viewer" hidden></pre>
         <p class="panel-description">OmniRouter: Интеллектуальная маршрутизация моделей (Claude 5, OpenAI o1/GPT-4o, Ollama), бюджеты задержки и автоматический fallback.</p>
         <div class="ui-4cfd81dd">
           <input type="text" id="router-test-task" placeholder="Задача для анализа (напр. 'Write an async web scraper')" class="ui-7623f055">
@@ -341,12 +467,27 @@
           <pre id="skill-exec-result" class="ui-89141dec"></pre>
         </div>
       </div>
-      <div class="inspector-content" id="inspector-session" role="tabpanel" hidden><div class="session-stats"><div><strong id="stat-total">0</strong><span>Запусков</span></div><div><strong id="stat-completed">0</strong><span>Завершено</span></div><div><strong id="stat-failed">0</strong><span>Ошибок</span></div></div><dl class="metadata-list"><dt>ID сессии</dt><dd id="session-id">—</dd><dt>Создана</dt><dd id="session-created">—</dd><dt>Режим</dt><dd>Локальный runtime</dd></dl><button class="secondary full-width" id="export-session" type="button">Экспортировать JSON</button><button class="text-danger full-width" id="archive-session" type="button">Архивировать сессию</button></div>
+      <div class="inspector-content" id="inspector-session" role="tabpanel" hidden>
+        <div class="session-stats"><div><strong id="stat-total">0</strong><span>Запусков</span></div><div><strong id="stat-completed">0</strong><span>Завершено</span></div><div><strong id="stat-failed">0</strong><span>Ошибок</span></div></div>
+        <dl class="metadata-list"><dt>ID сессии</dt><dd id="session-id">—</dd><dt>Создана</dt><dd id="session-created">—</dd><dt>Режим</dt><dd>Локальный runtime</dd><dt>Рабочая папка</dt><dd id="workspace-label">workspace</dd></dl>
+        <button class="secondary full-width" id="export-session" type="button">Экспортировать JSON</button>
+        <button class="text-danger full-width" id="archive-session" type="button">Архивировать сессию</button>
+        <details class="tech-details advanced-payload" id="advanced-payload"><summary>Файл и дополнительные параметры</summary>
+          <p class="panel-description">Файл читается из рабочей папки и добавляется к задаче. JSON — для дополнительных параметров планировщика.</p>
+          <div class="file-context" id="file-context" hidden><svg><use href="#i-file"/></svg><span id="file-context-name"></span><button class="icon-button" id="clear-file" type="button" aria-label="Убрать файл"><svg><use href="#i-close"/></svg></button></div>
+          <button class="secondary small-button" id="choose-file" type="button"><svg><use href="#i-file"/></svg>Выбрать файл</button>
+          <label class="sr-only" for="payload">Параметры JSON</label>
+          <textarea id="payload" aria-label="Параметры JSON" placeholder='{"path": "README.md"}'></textarea>
+        </details>
+        <details class="tech-details"><summary>Режим работы</summary>
+          <button class="mode-button" id="mode-button" type="button" aria-expanded="false"><span class="mode-dot"></span><span id="mode-label">Автономный</span><svg><use href="#i-chevron"/></svg></button>
+        </details>
+      </div>
     </aside>
   </div>
 
   <p class="toast" id="notice" role="status" aria-live="polite" hidden></p>
   <dialog id="file-dialog" class="modal"><form method="dialog" class="modal-heading"><div><div class="eyebrow">WORKSPACE</div><h2>Выбрать файл</h2></div><button class="icon-button" value="cancel" aria-label="Закрыть"><svg><use href="#i-close"/></svg></button></form><div class="file-path" id="file-path">workspace</div><div class="file-browser" id="file-browser"><p class="muted">Загрузка файлов…</p></div><p class="panel-description">Показаны только доступные файлы рабочей папки. Файл будет прочитан, но не изменён.</p></dialog>
-  <dialog id="key-dialog" class="modal"><form id="api-key-form"><div class="modal-heading"><div><div class="eyebrow">ПОДКЛЮЧЕНИЕ</div><h2>API-ключ Synapse</h2></div></div><p class="panel-description">Нужен только если на сервере задан <code>SYNAPSE_API_KEY</code>. Ключ хранится в sessionStorage текущей вкладки.</p><label for="api-key">API-ключ</label><input id="api-key" type="password" autocomplete="off"><div class="modal-actions"><button class="secondary" id="cancel-key" type="button">Отмена</button><button type="submit">Сохранить и подключить</button></div></form></dialog>
+  <dialog id="key-dialog" class="modal"><form id="api-key-form"><div class="modal-heading"><div><h2>Ключ доступа к серверу</h2></div></div><p class="panel-description">Введите ключ, который предоставил администратор этого сервера. Браузер использует его для запросов к Synapse до закрытия вкладки.</p><label for="api-key">Ключ доступа</label><input id="api-key" type="password" autocomplete="off" required><div class="modal-actions"><button class="secondary" id="cancel-key" type="button">Отмена</button><button type="submit">Подключиться</button></div></form></dialog>
 </body>
 </html>

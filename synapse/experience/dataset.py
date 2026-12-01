@@ -82,7 +82,12 @@ class DatasetSnapshotStore:
         shuffled = list(ids)
         random.Random(seed).shuffle(shuffled)
         train_end = max(1, int(len(shuffled) * train_ratio))
-        dev_end = min(len(shuffled) - 1, train_end + max(1, int(len(shuffled) * dev_ratio)))
+        # A single (or heavily deduplicated) record must not be repeated in
+        # holdout: clamp dev_end so it never precedes train_end. With one
+        # record this yields train=[one], dev=(), holdout=(), which preflight
+        # rejects via non_empty_holdout_required while still allowing the
+        # operator to create the snapshot.
+        dev_end = max(train_end, min(len(shuffled) - 1, train_end + max(1, int(len(shuffled) * dev_ratio))))
         train_ids = tuple(shuffled[:train_end])
         dev_ids = tuple(shuffled[train_end:dev_end])
         holdout_ids = tuple(shuffled[dev_end:])
