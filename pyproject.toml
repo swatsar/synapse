@@ -75,6 +75,7 @@ dev = [
 verification = [
     "axiom-axle>=1.9.0",
 ]
+full = [
     "synapse-agent[gui,dev]",
 ]
 evaluation = [

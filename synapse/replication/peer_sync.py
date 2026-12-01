@@ -8,7 +8,10 @@ deterministic conflict resolution that the portable bundle path lacked.
 
 from __future__ import annotations
 
+import json as _json
+import os
 import time
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,14 +27,39 @@ class Peer:
 
 
 class PeerSyncManager:
-    def __init__(self) -> None:
+    def __init__(self, storage_path: str | Path | None = None) -> None:
+        self.storage_path = Path(storage_path or os.getenv("SYNAPSE_PEER_SYNC_PATH", str(Path.cwd() / ".synapse" / "peer_sync.json")))
+        self.storage_path.parent.mkdir(parents=True, exist_ok=True)
         self._peers: dict[str, Peer] = {}
         self._state: dict[str, dict[str, Any]] = {}
         self._conflicts: list[dict[str, Any]] = []
+        self._load()
+
+    def _load(self) -> None:
+        if self.storage_path.is_file():
+            try:
+                data = _json.loads(self.storage_path.read_text(encoding="utf-8"))
+                self._peers = {p["peer_id"]: Peer(**p) for p in data.get("peers", [])}
+                self._state = data.get("state", {})
+                self._conflicts = data.get("conflicts", [])
+            except Exception:
+                pass
+
+    def _save(self) -> None:
+        try:
+            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+            self.storage_path.write_text(_json.dumps({
+                "peers": [{"peer_id": p.peer_id, "base_url": p.base_url, "last_seen": p.last_seen, "version": p.version} for p in self._peers.values()],
+                "state": self._state,
+                "conflicts": self._conflicts,
+            }, indent=2), encoding="utf-8")
+        except Exception:
+            pass
 
     def register_peer(self, peer_id: str, base_url: str) -> Peer:
         peer = Peer(peer_id=peer_id, base_url=base_url.rstrip("/"))
         self._peers[peer_id] = peer
+        self._save()
         return peer
 
     def peers(self) -> list[dict[str, Any]]:
@@ -47,6 +75,7 @@ class PeerSyncManager:
             if peer_id in self._peers:
                 self._peers[peer_id].version = max(self._peers[peer_id].version, version)
                 self._peers[peer_id].last_seen = time.time()
+            self._save()
             return {"status": "applied", "key": key, "version": version}
         if version == current["version"] and value == current["value"]:
             return {"status": "duplicate", "key": key, "version": version}
@@ -61,9 +90,23 @@ class PeerSyncManager:
             value = self._state[key]["value"]
         self._state[key] = {"value": value, "version": chosen_version, "source": "resolved", "updated_at": time.time()}
         self._conflicts = [c for c in self._conflicts if c["key"] != key]
+        self._save()
         return {"status": "resolved", "key": key, "version": chosen_version}
 
-    def state(self) -> dict[str, Any]:
+    def push_state(self, key: str, value: Any, version: int) -> list[dict[str, Any]]:
+        results = []
+        for peer in list(self._peers.values()):
+            try:
+                import httpx
+                resp = httpx.post(
+                    f"{peer.base_url}/api/v1/replication/sync/apply",
+                    json={"key": key, "value": value, "version": version, "peer_id": "local"},
+                    timeout=5.0,
+                )
+                results.append({"peer_id": peer.peer_id, "status_code": resp.status_code, "body": resp.json() if resp.headers.get("content-type","").startswith("application/json") else resp.text})
+            except Exception as exc:
+                results.append({"peer_id": peer.peer_id, "error": str(exc)})
+        return results
         return {k: {"version": v["version"], "source": v["source"]} for k, v in self._state.items()}
 
     def conflicts(self) -> list[dict[str, Any]]:

@@ -155,7 +155,12 @@ async def apply_remote_state(data: SyncApplyRequest) -> dict[str, Any]:
     return {**result, "protocol_version": "1.0"}
 
 
-@router.post("/conflicts/resolve")
+@router.post("/sync/push")
+async def push_state(key: str, value: Any, version: int) -> dict[str, Any]:
+    results = get_peer_sync_manager().push_state(key, value, version)
+    # also apply locally
+    get_peer_sync_manager().apply_remote(key, value, version, "local")
+    return {"results": results, "protocol_version": "1.0"}
 async def resolve_conflict(data: ConflictResolveRequest) -> dict[str, Any]:
     result = get_peer_sync_manager().resolve_conflict(data.key, data.chosen_version, data.value)
     return {**result, "protocol_version": "1.0"}

@@ -83,6 +83,11 @@ async def lifespan(application: FastAPI):
     workspace = Path(
         os.getenv("SYNAPSE_WORKSPACE_ROOT") or os.getcwd()
     ).expanduser().resolve()
+    try:
+        from synapse.restore import apply_pending
+        apply_pending(workspace)
+    except Exception:
+        pass
     container = get_runtime_container()
     if container.workspace_root != workspace:
         # The runtime container owns workspace-scoped stores and a durable work
@@ -688,7 +693,18 @@ async def health_check(request: Request):
     return await container.health()
 
 
-@app.get("/api/v1/ha/status")
+@app.get("/api/v1/perf/stats")
+async def perf_stats(request: Request):
+    container = getattr(request.app.state, "container", None)
+    router = getattr(container, "omnirouter", None) if container else None
+    stats = router.get_stats() if router is not None and hasattr(router, "get_stats") else {}
+    tasks = _store(request.app).list_all_tasks()
+    return {
+        "tasks_total": len(tasks),
+        "tasks_completed": sum(t.get("status") == "completed" for t in tasks),
+        "router": stats,
+        "protocol_version": PROTOCOL_VERSION,
+    }
 async def ha_status(request: Request):
     container = getattr(request.app.state, "container", None)
     health = await (container.health() if container is not None else {"status": "unknown"})
