@@ -105,10 +105,12 @@ class LocalTransformersProvider:
         except ImportError as exc:
             raise LocalModelUnavailable(f"local transformers runtime unavailable: {exc}") from exc
         dtype = torch.float16 if self.device == "cuda" else torch.float32
-        tokenizer = AutoTokenizer.from_pretrained(str(self.model_path), local_files_only=True)
+        # Offline load only. No Hub download or remote revision lookup.
+        tokenizer = AutoTokenizer.from_pretrained(str(self.model_path), local_files_only=True)  # nosec B615
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
-        model = AutoModelForCausalLM.from_pretrained(
+        # Offline load only. No Hub download or remote revision lookup.
+        model = AutoModelForCausalLM.from_pretrained(  # nosec B615
             str(self.model_path), local_files_only=True, dtype=dtype,
         )
         if self.adapter_path is not None:

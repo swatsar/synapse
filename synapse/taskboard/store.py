@@ -601,12 +601,14 @@ class TaskBoardStore:
             where = " AND ".join(clauses)
             total = int(
                 db.execute(
-                    f"SELECT COUNT(*) FROM taskboard_tasks WHERE {where}",  # noqa: S608
+                    # Only fixed predicates are joined. All values are bound.
+                    f"SELECT COUNT(*) FROM taskboard_tasks WHERE {where}",  # nosec B608
                     args,
                 ).fetchone()[0]
             )
             rows = db.execute(
-                f"SELECT * FROM taskboard_tasks WHERE {where} "  # noqa: S608
+                # Only fixed predicates are joined. All values are bound.
+                f"SELECT * FROM taskboard_tasks WHERE {where} "  # nosec B608
                 "ORDER BY priority DESC, created_at ASC, task_id ASC LIMIT ? OFFSET ?",
                 [*args, limit, offset],
             ).fetchall()

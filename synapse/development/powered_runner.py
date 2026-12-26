@@ -193,7 +193,8 @@ def default_token_counter(base_model: str | Path) -> TokenCountFn:
     try:
         from transformers import AutoTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(str(base_model))
+        # Offline load only. No Hub download or remote revision lookup.
+        tokenizer = AutoTokenizer.from_pretrained(str(base_model), local_files_only=True)  # nosec B615
     except Exception as exc:  # pragma: no cover - environment dependent
         raise TokenizerUnavailable(f"could not load tokenizer from {base_model}: {exc}") from exc
 

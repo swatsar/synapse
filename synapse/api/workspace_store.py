@@ -848,7 +848,8 @@ class WorkspaceStore:
         values.append(limit)
         with self._connect() as db:
             rows = db.execute(
-                "SELECT * FROM personal_memories WHERE " + " AND ".join(clauses)
+                # Only fixed predicates are joined. All values are bound.
+                "SELECT * FROM personal_memories WHERE " + " AND ".join(clauses)  # nosec B608
                 + " ORDER BY updated_at DESC LIMIT ?",
                 values,
             ).fetchall()
@@ -1070,7 +1071,8 @@ class WorkspaceStore:
         values.extend([goal_id, owner_id])
         with self._connect() as db:
             db.execute(
-                f"UPDATE personal_goals SET {','.join(assignments)} WHERE goal_id=? AND owner_id=?",
+                # Column names are allowlisted above. Values use placeholders.
+                f"UPDATE personal_goals SET {','.join(assignments)} WHERE goal_id=? AND owner_id=?",  # nosec B608
                 values,
             )
             db.execute(
@@ -1231,7 +1233,8 @@ class WorkspaceStore:
         values.append(analysis_id)
         with self._connect() as db:
             db.execute(
-                f"UPDATE project_analyses SET {','.join(assignments)} WHERE analysis_id=?",
+                # Column names are allowlisted above. Values use placeholders.
+                f"UPDATE project_analyses SET {','.join(assignments)} WHERE analysis_id=?",  # nosec B608
                 values,
             )
             db.execute(
@@ -1541,7 +1544,8 @@ class WorkspaceStore:
         values.append(task_id)
         with self._connect() as db:
             db.execute(
-                f"UPDATE coding_tasks SET {','.join(assignments)} WHERE task_id=?", values
+                # Column names are allowlisted above. Values use placeholders.
+                f"UPDATE coding_tasks SET {','.join(assignments)} WHERE task_id=?", values  # nosec B608
             )
             db.execute(
                 "INSERT INTO coding_task_events(task_id,event,detail_json,created_at) "

@@ -314,7 +314,8 @@ class ExperienceStore:
             db = self._connect()
             placeholders = ",".join("?" for _ in experience_ids)
             rows = db.execute(
-                f"SELECT payload_json FROM experiences WHERE experience_id IN ({placeholders})",  # noqa: S608
+                # Only placeholder counts vary. IDs are bound separately.
+                f"SELECT payload_json FROM experiences WHERE experience_id IN ({placeholders})",  # nosec B608
                 list(experience_ids),
             ).fetchall()
             records = {record.experience_id: record for record in (

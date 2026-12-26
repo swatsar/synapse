@@ -546,11 +546,13 @@ class HorizonStore:
             db = self._connect()
             total = int(
                 db.execute(
-                    f"SELECT COUNT(*) FROM horizon_sessions WHERE {where}", params
+                    # Only fixed predicates are joined. All values are bound.
+                    f"SELECT COUNT(*) FROM horizon_sessions WHERE {where}", params  # nosec B608
                 ).fetchone()[0]
             )
             rows = db.execute(
-                f"SELECT * FROM horizon_sessions WHERE {where} "
+                # Only fixed predicates are joined. All values are bound.
+                f"SELECT * FROM horizon_sessions WHERE {where} "  # nosec B608
                 "ORDER BY updated_at DESC, session_id DESC LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             ).fetchall()

@@ -7,10 +7,11 @@ import json
 import ssl
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
 
 from synapse.node.actions import NODE_ACTIONS, execute
 from synapse.node.protocol import PROTOCOL_VERSION, decode, encode
@@ -18,16 +19,17 @@ from synapse.node.store import NodeRuntimeStore
 
 
 def _post(url: str, payload: dict[str, Any], context: ssl.SSLContext, timeout: float = 15.0) -> dict[str, Any]:
+    target = urlsplit(url)
+    if target.scheme != "https" or not target.hostname:
+        raise ValueError("Expected an HTTPS URL with a host")
     data = encode(payload)
-    request = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+    response = httpx.post(
+        url, content=data, headers={"Content-Type": "application/json"},
+        verify=context, timeout=timeout, follow_redirects=False,
     )
-    try:
-        with urllib.request.urlopen(request, context=context, timeout=timeout) as response:
-            return decode(response.read())
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")[:300]
-        raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
+    if not response.is_success:
+        raise RuntimeError(f"HTTP {response.status_code}: {response.text[:300]}")
+    return decode(response.content)
 
 
 def _ssl_context(ca_cert: Path, cert: Path | None = None, key: Path | None = None) -> ssl.SSLContext:
@@ -151,7 +153,7 @@ def run(args) -> int:
                      "protocol_version": PROTOCOL_VERSION},
                     context,
                 )
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (httpx.RequestError, TimeoutError) as exc:
             print(f"connection lost: {type(exc).__name__}", file=sys.stderr, flush=True)
         except Exception as exc:
             print(f"node error: {type(exc).__name__}: {str(exc)[:300]}", file=sys.stderr, flush=True)

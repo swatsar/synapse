@@ -21,7 +21,7 @@ import os
 import random
 import sys
 import time
-import urllib.request
+from urllib.parse import urlsplit
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -91,6 +91,9 @@ def _download_to_cache(
     byte_range: tuple[int, int] | None = None,
     timeout: float = 120.0,
 ) -> dict[str, Any]:
+    target = urlsplit(url)
+    if target.scheme != "https" or not target.hostname:
+        raise ValueError("Expected an HTTPS URL with a host")
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_file() and path.stat().st_size > 0:
         return {
@@ -109,20 +112,19 @@ def _download_to_cache(
         if end - start + 1 > 64_000_000:
             raise ValueError("byte_range too large for this offline downloader")
         headers["Range"] = f"bytes={start}-{end}"
-    request = urllib.request.Request(url, headers=headers)
+    import httpx
+
     temp_path = path.with_suffix(path.suffix + ".part")
     digest = hashlib.sha256()
     size = 0
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        if byte_range is not None and getattr(response, "status", 200) != 206:
+    with httpx.stream("GET", url, headers=headers, timeout=timeout, follow_redirects=True) as response:
+        response.raise_for_status()
+        if byte_range is not None and response.status_code != 206:
             raise RuntimeError(
-                f"server did not honor Range request for {url} (status {response.status})"
+                f"server did not honor Range request for {url} (status {response.status_code})"
             )
         with temp_path.open("wb") as handle:
-            while True:
-                block = response.read(1 << 16)
-                if not block:
-                    break
+            for block in response.iter_bytes(chunk_size=1 << 16):
                 handle.write(block)
                 digest.update(block)
                 size += len(block)

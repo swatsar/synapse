@@ -304,10 +304,12 @@ class CoreAgentStore:
         with self._lock:
             db = self._connect()
             total = int(
-                db.execute(f"SELECT COUNT(*) FROM core_agents WHERE {where}", params).fetchone()[0]
+                # Only fixed predicates are joined. All values are bound.
+                db.execute(f"SELECT COUNT(*) FROM core_agents WHERE {where}", params).fetchone()[0]  # nosec B608
             )
             rows = db.execute(
-                f"SELECT * FROM core_agents WHERE {where} "
+                # Only fixed predicates are joined. All values are bound.
+                f"SELECT * FROM core_agents WHERE {where} "  # nosec B608
                 "ORDER BY updated_at DESC, agent_id DESC LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             ).fetchall()
@@ -344,7 +346,8 @@ class CoreAgentStore:
         with self._lock:
             db = self._connect()
             rows = db.execute(
-                "SELECT * FROM core_agent_events WHERE "
+                # Only fixed predicates are joined. All values are bound.
+                "SELECT * FROM core_agent_events WHERE "  # nosec B608
                 + " AND ".join(clauses)
                 + " ORDER BY event_id ASC LIMIT ?",
                 (*params, limit),

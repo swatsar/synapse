@@ -133,9 +133,10 @@ class DockerTrainingSandbox:
             "--cpus",
             str(limits.get("cpu", 1)),
             "--memory",
-            f"{limits.get("memory_mb", 512)}m",
+            f"{limits.get('memory_mb', 512)}m",
             "--tmpfs",
-            "/tmp:rw,noexec,nosuid,size=64m",
+            # Per-container tmpfs mount, no host temporary file.
+            "/tmp:rw,noexec,nosuid,size=64m",  # nosec B108
             "--volume",
             f"{input_dir}:/workspace/input:ro",
             "--volume",

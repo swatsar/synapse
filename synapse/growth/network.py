@@ -493,7 +493,8 @@ class GrowthNetwork:
             else "last_seen DESC"
         )
         rows = db.execute(
-            f"SELECT * FROM nodes ORDER BY {order_sql} LIMIT ?",  # noqa: S608
+            # The sort expression is one of two fixed literals.
+            f"SELECT * FROM nodes ORDER BY {order_sql} LIMIT ?",  # nosec B608
             (max(1, min(limit, 200)),),
         ).fetchall()
         return [
@@ -528,32 +529,35 @@ class GrowthNetwork:
             params.extend(node_ids)
         if myelinated_only:
             rows = db.execute(
+                # Only placeholder counts vary. IDs are bound separately.
                 f"""SELECT e.*, s.label AS src_label, d.label AS dst_label
                    FROM edges e
                    JOIN nodes s ON s.node_id=e.src
                    JOIN nodes d ON d.node_id=e.dst
                    WHERE e.myelinated=1{node_filter}
-                   ORDER BY e.weight DESC LIMIT ?""",
+                   ORDER BY e.weight DESC LIMIT ?""",  # nosec B608
                 (*params, max(1, min(limit, 600))),
             ).fetchall()
         elif weak_only:
             rows = db.execute(
+                # Only placeholder counts vary. IDs are bound separately.
                 f"""SELECT e.*, s.label AS src_label, d.label AS dst_label
                    FROM edges e
                    JOIN nodes s ON s.node_id=e.src
                    JOIN nodes d ON d.node_id=e.dst
                    WHERE e.failures >= 2 AND e.failures > e.successes{node_filter}
-                   ORDER BY e.failures DESC, e.weight ASC LIMIT ?""",
+                   ORDER BY e.failures DESC, e.weight ASC LIMIT ?""",  # nosec B608
                 (*params, max(1, min(limit, 600))),
             ).fetchall()
         else:
             rows = db.execute(
+                # Only placeholder counts vary. IDs are bound separately.
                 f"""SELECT e.*, s.label AS src_label, d.label AS dst_label
                    FROM edges e
                    JOIN nodes s ON s.node_id=e.src
                    JOIN nodes d ON d.node_id=e.dst
                    WHERE 1=1{node_filter}
-                   ORDER BY e.weight DESC LIMIT ?""",
+                   ORDER BY e.weight DESC LIMIT ?""",  # nosec B608
                 (*params, max(1, min(limit, 600))),
             ).fetchall()
         return [

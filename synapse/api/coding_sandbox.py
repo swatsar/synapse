@@ -13,7 +13,6 @@ import json
 import os
 import shutil
 import subprocess
-import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -88,11 +87,17 @@ class DockerCodingSandbox:
             return False
         try:
             completed = subprocess.run(
-                [self.docker_binary(), "info"], capture_output=True, text=True,
+                [self.docker_binary(), "info", "--format", "{{json .SecurityOptions}}"],
+                capture_output=True, text=True,
                 timeout=10, check=False,
             )
-            return completed.returncode == 0
-        except (OSError, subprocess.SubprocessError):
+            if completed.returncode != 0:
+                return False
+            # Docker loads its built-in filter by default. An explicit
+            # seccomp=default would request a file named "default".
+            options = json.loads(completed.stdout)
+            return isinstance(options, list) and "name=seccomp,profile=builtin" in options
+        except (OSError, subprocess.SubprocessError, ValueError):
             return False
 
     def build_command(self, contract: CodingSandboxContract) -> list[str]:
@@ -114,7 +119,6 @@ class DockerCodingSandbox:
             "--rm", "--network", contract.network,
             "--read-only" if contract.read_only else "--read-write",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-            "--security-opt", "seccomp=default",
             "--pids-limit", str(contract.pids_limit),
             "--cpus", str(contract.cpu_limit),
             "--memory", f"{contract.memory_mb}m",

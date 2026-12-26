@@ -6,7 +6,6 @@ availability in the current environment.
 """
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -62,9 +61,7 @@ def gguf_runtime_supported() -> bool:
 
 def ollama_probe_available(*, timeout: float = 1.5) -> bool | None:
     """True/False if the Ollama provider is present and responding, else None."""
-    import asyncio
-    from pathlib import Path
-    from urllib.request import urlopen
+    import httpx
 
     roots = [
         "http://localhost:11434/api/tags",
@@ -72,8 +69,7 @@ def ollama_probe_available(*, timeout: float = 1.5) -> bool | None:
     ]
     for root in roots:
         try:
-            with urlopen(root, timeout=timeout) as resp:
-                return resp.status == 200
+            return httpx.get(root, timeout=timeout, trust_env=False).status_code == 200
         except Exception:
             continue
     return None

@@ -577,10 +577,12 @@ def train_lora(
     _progress("loading_model", records=len(records), holdout_records=len(holdout_records))
     device = _select_device(torch, require_gpu=require_gpu)
     dtype = torch.float16 if device == "cuda" else torch.float32
-    tokenizer = AutoTokenizer.from_pretrained(str(base_path), local_files_only=True)
+    # Offline load only. No Hub download or remote revision lookup.
+    tokenizer = AutoTokenizer.from_pretrained(str(base_path), local_files_only=True)  # nosec B615
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    model = AutoModelForCausalLM.from_pretrained(
+    # Offline load only. No Hub download or remote revision lookup.
+    model = AutoModelForCausalLM.from_pretrained(  # nosec B615
         str(base_path), local_files_only=True, dtype=dtype,
     ).to(device)
     model.config.use_cache = False
@@ -903,7 +905,8 @@ def train_lora(
         del optimizer
         del model
         gc.collect()
-        reload_base = AutoModelForCausalLM.from_pretrained(
+        # Offline load only. No Hub download or remote revision lookup.
+        reload_base = AutoModelForCausalLM.from_pretrained(  # nosec B615
             str(base_path), local_files_only=True, dtype=dtype,
         ).to(device)
         reloaded = PeftModel.from_pretrained(reload_base, str(output_path), is_trainable=False)

@@ -15,17 +15,14 @@ from typing import Any
 import aiosqlite
 
 from synapse.work.models import (
-    ALLOWED_TRANSITIONS,
     Approval,
     ApprovalDecision,
     Budget,
     CostRecord,
     InvalidTransition,
     Lease,
-    Project,
     Run,
     Task,
-    TERMINAL_STATUSES,
     WorkStatus,
     can_transition,
 )
@@ -185,7 +182,8 @@ class WorkEngine:
                 predicates += " AND version=?"
                 args.append(expected_version)
             cur = await db.execute(
-                f"UPDATE tasks SET status=?, version=version+1 WHERE {predicates}",  # noqa: S608
+                # Only fixed predicates are joined. All values are bound.
+                f"UPDATE tasks SET status=?, version=version+1 WHERE {predicates}",  # nosec B608
                 [target.value, *args],
             )
             if cur.rowcount != 1:
@@ -226,7 +224,8 @@ class WorkEngine:
                 predicates += " AND revision=?"
                 args.append(expected_revision)
             cur = await db.execute(
-                f"UPDATE runs SET status=?, revision=revision+1 WHERE {predicates}",  # noqa: S608
+                # Only fixed predicates are joined. All values are bound.
+                f"UPDATE runs SET status=?, revision=revision+1 WHERE {predicates}",  # nosec B608
                 [target.value, *args],
             )
             if cur.rowcount != 1:

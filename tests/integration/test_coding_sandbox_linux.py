@@ -22,10 +22,15 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
-def sandbox():
-    image = os.getenv("SYNAPSE_CODING_SANDBOX_IMAGE", "")
+def sandbox(monkeypatch):
+    pinned = os.getenv("SYNAPSE_CI_PYTHON_IMAGE")
+    image = pinned or os.getenv("SYNAPSE_CODING_SANDBOX_IMAGE", "")
+    if pinned:
+        monkeypatch.setenv("SYNAPSE_CODING_SANDBOX_ALLOWED_IMAGES", pinned)
     backend = DockerCodingSandbox(image=image)
-    if not backend.available():
+    if pinned:
+        assert backend.available(), "CI requires a Docker daemon with built-in seccomp"
+    elif not backend.available():
         pytest.skip("no verified Linux Docker coding backend on this host")
     return backend
 
@@ -33,7 +38,12 @@ def sandbox():
 def _contract(workspace: Path, sandbox: DockerCodingSandbox, snapshot: Path, output: Path):
     return CodingSandboxContract(
         execution_id="canary-1", workspace_id=str(workspace), image=sandbox.image,
-        command=("-c", "import os,sys;print(os.getuid());sys.exit(0)"),
+        command=(
+            "python", "-c",
+            "import os; assert os.getuid() == 65534; "
+            "assert set(os.listdir('/sys/class/net')) == {'lo'}; "
+            "assert 'Seccomp:\\t2' in open('/proc/self/status').read()",
+        ),
         input_dir=str(snapshot), output_dir=str(output), deadline_seconds=60,
     )
 
@@ -63,6 +73,7 @@ def test_no_host_secret_and_no_snapshot_mutation(sandbox, tmp_path):
     snapshot = prepare_snapshot(source=source, workspace_root=workspace, execution_id="snap-2")
     output = workspace / ".synapse" / "coding-output" / "canary-2"
     result = sandbox.run(_contract(workspace, sandbox, snapshot, output))
+    assert result.status == "passed", result.output
     assert "SYNTHETIC_CANARY" not in result.output
     assert (source / "canary.py").read_text(encoding="utf-8") == "# synthetic\n"
 
@@ -75,7 +86,7 @@ def test_container_cleanup_and_artifact_integrity(sandbox, tmp_path):
     snapshot = prepare_snapshot(source=source, workspace_root=workspace, execution_id="snap-3")
     output = workspace / ".synapse" / "coding-output" / "canary-3"
     result = sandbox.run(_contract(workspace, sandbox, snapshot, output))
-    assert result.status in {"passed", "failed"}
+    assert result.status == "passed", result.output
     assert not list(output.glob(".*.cid"))
     assert all(item.get("sha256") for item in result.artifacts)
 

@@ -592,10 +592,12 @@ class LearningCycle:
         with self._lock:
             db = self._connect()
             total = int(
-                db.execute(f"SELECT COUNT(*) FROM learning_examples{where}", params).fetchone()[0]
+                # Only fixed predicates are joined. All values are bound.
+                db.execute(f"SELECT COUNT(*) FROM learning_examples{where}", params).fetchone()[0]  # nosec B608
             )
             rows = db.execute(
-                f"SELECT entry_json FROM learning_examples{where} "
+                # Only fixed predicates are joined. All values are bound.
+                f"SELECT entry_json FROM learning_examples{where} "  # nosec B608
                 "ORDER BY verified DESC, origin ASC, last_seen_at DESC "
                 "LIMIT ? OFFSET ?",
                 (*params, limit, offset),

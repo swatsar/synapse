@@ -6,7 +6,6 @@ Enforces process isolation, environment hygiene, resource limits, and network re
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import logging
 import os
@@ -221,8 +220,8 @@ def run():
         raise TypeError(f"Skill handler must return a dict, got {type(res).__name__}")
 
     res["_worker_pid"] = os.getpid()
-    with open(payload_file + ".out", "wb") as f:
-        pickle.dump({"success": True, "result": res}, f)
+    with open(payload_file + ".out", "w", encoding="utf-8") as f:
+        json.dump({"success": True, "result": res}, f, allow_nan=False)
 
 if __name__ == "__main__":
     try:
@@ -231,8 +230,8 @@ if __name__ == "__main__":
     except Exception as e:
         import traceback
         payload_file = sys.argv[1]
-        with open(payload_file + ".out", "wb") as f:
-            pickle.dump({"success": False, "error": str(e), "traceback": traceback.format_exc()}, f)
+        with open(payload_file + ".out", "w", encoding="utf-8") as f:
+            json.dump({"success": False, "error": str(e), "traceback": traceback.format_exc()}, f)
         sys.exit(1)
 '''
 
@@ -385,8 +384,11 @@ class IsolatedWorkerBackend:
                 stderr_text = stderr_data.decode("utf-8", errors="replace")
                 raise RuntimeError(f"Worker process crashed without output (exit code {proc.returncode}): {stderr_text}")
 
-            with open(output_path, "rb") as f:
-                worker_result = pickle.load(f)
+            # Results cross from the worker back into the trusted parent.
+            with open(output_path, encoding="utf-8") as f:
+                worker_result = json.load(f)
+            if not isinstance(worker_result, dict):
+                raise RuntimeError("Invalid worker response")
 
             if not worker_result.get("success", False):
                 err = worker_result.get("error", "Unknown worker error")
@@ -394,9 +396,9 @@ class IsolatedWorkerBackend:
                 raise RuntimeError(f"Worker execution failed: {err}\n{tb}")
 
             result = worker_result["result"]
-            if isinstance(result, dict):
-                result["worker_pid"] = result.get("_worker_pid")
-                result["output"] = dict(result)
-                if "success" not in result:
-                    result["success"] = True
+            if not isinstance(result, dict):
+                raise RuntimeError("Invalid worker result")
+            result["worker_pid"] = result.get("_worker_pid")
+            result["output"] = dict(result)
+            result.setdefault("success", True)
             return result

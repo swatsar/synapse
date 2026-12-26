@@ -7,7 +7,6 @@ written, then atomically promoted to the final path.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import shutil
 import uuid
@@ -92,8 +91,10 @@ def merge_lora_adapter(
     staging.mkdir()
     try:
         dtype = torch.float32
-        tokenizer = AutoTokenizer.from_pretrained(str(base), local_files_only=True)
-        model = AutoModelForCausalLM.from_pretrained(
+        # Offline load only. No Hub download or remote revision lookup.
+        tokenizer = AutoTokenizer.from_pretrained(str(base), local_files_only=True)  # nosec B615
+        # Offline load only. No Hub download or remote revision lookup.
+        model = AutoModelForCausalLM.from_pretrained(  # nosec B615
             str(base), local_files_only=True, dtype=dtype
         )
         before = {
@@ -167,8 +168,10 @@ def reload_and_check(path: str | Path, *, prompt: str = "Повтори: Synapse
         return {"success": False, "status": "missing_config"}
     started = time.perf_counter()
     try:
-        tokenizer = AutoTokenizer.from_pretrained(str(target), local_files_only=True)
-        model = AutoModelForCausalLM.from_pretrained(
+        # Offline load only. No Hub download or remote revision lookup.
+        tokenizer = AutoTokenizer.from_pretrained(str(target), local_files_only=True)  # nosec B615
+        # Offline load only. No Hub download or remote revision lookup.
+        model = AutoModelForCausalLM.from_pretrained(  # nosec B615
             str(target), local_files_only=True, dtype=torch.float32
         )
         model.eval()

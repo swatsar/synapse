@@ -735,11 +735,13 @@ class CognitiveMemoryStore:
             db = self._connect()
             total = int(
                 db.execute(
-                    f"SELECT COUNT(*) FROM cognition_memory WHERE {where}", params
+                    # Only fixed predicates are joined. All values are bound.
+                    f"SELECT COUNT(*) FROM cognition_memory WHERE {where}", params  # nosec B608
                 ).fetchone()[0]
             )
             rows = db.execute(
-                f"SELECT * FROM cognition_memory WHERE {where} "
+                # Only fixed predicates are joined. All values are bound.
+                f"SELECT * FROM cognition_memory WHERE {where} "  # nosec B608
                 "ORDER BY updated_at DESC, memory_id DESC LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             ).fetchall()
@@ -794,7 +796,8 @@ class CognitiveMemoryStore:
         with self._lock:
             db = self._connect()
             rows = db.execute(
-                "SELECT * FROM cognition_memory WHERE "
+                # Predicates and question marks only. Values are bound.
+                "SELECT * FROM cognition_memory WHERE "  # nosec B608
                 + " AND ".join(clauses)
                 + " ORDER BY updated_at DESC, memory_id DESC",
                 params,
@@ -938,7 +941,8 @@ class CognitiveMemoryStore:
         with self._lock:
             db = self._connect()
             rows = db.execute(
-                "SELECT * FROM cognition_memory_events WHERE "
+                # Only fixed predicates are joined. All values are bound.
+                "SELECT * FROM cognition_memory_events WHERE "  # nosec B608
                 + " AND ".join(clauses)
                 + " ORDER BY event_id ASC LIMIT ?",
                 (*params, limit),
@@ -983,12 +987,14 @@ class CognitiveMemoryStore:
             db = self._connect()
             total = int(
                 db.execute(
-                    f"SELECT COUNT(*) FROM cognition_memory_conflicts WHERE {where}",
+                    # Only fixed predicates are joined. All values are bound.
+                    f"SELECT COUNT(*) FROM cognition_memory_conflicts WHERE {where}",  # nosec B608
                     params,
                 ).fetchone()[0]
             )
             rows = db.execute(
-                f"SELECT * FROM cognition_memory_conflicts WHERE {where} "
+                # Only fixed predicates are joined. All values are bound.
+                f"SELECT * FROM cognition_memory_conflicts WHERE {where} "  # nosec B608
                 "ORDER BY updated_at DESC, conflict_id DESC LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             ).fetchall()
