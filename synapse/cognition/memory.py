@@ -736,7 +736,8 @@ class CognitiveMemoryStore:
             total = int(
                 db.execute(
                     # Only fixed predicates are joined. All values are bound.
-                    f"SELECT COUNT(*) FROM cognition_memory WHERE {where}", params  # nosec B608
+                    f"SELECT COUNT(*) FROM cognition_memory WHERE {where}",  # nosec B608
+                    params,
                 ).fetchone()[0]
             )
             rows = db.execute(

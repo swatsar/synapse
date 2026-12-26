@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
 
@@ -71,22 +72,32 @@ def issue_leaf(
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - dt.timedelta(minutes=5))
         .not_valid_after(now + dt.timedelta(hours=hours))
-        .add_extension(
-            x509.SubjectAlternativeName(
-                [x509.DNSName(host) if not host.replace(".", "").isdigit() else x509.IPAddress(
-                    __import__("ipaddress").ip_address(host)
-                ) for host in hosts]
-            ),
-            critical=False,
-        )
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(
             x509.ExtendedKeyUsage(
-                [x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH if client else x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]
+                [
+                    (
+                        x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH
+                        if client
+                        else x509.oid.ExtendedKeyUsageOID.SERVER_AUTH
+                    )
+                ]
             ),
             critical=False,
         )
     )
+    # Client identity may be carried solely by the subject. An extension
+    # with an empty GeneralNames sequence is invalid.
+    if hosts:
+        names: list[x509.GeneralName] = []
+        for host in hosts:
+            try:
+                address = ip_address(host)
+            except ValueError:
+                names.append(x509.DNSName(host))
+            else:
+                names.append(x509.IPAddress(address))
+        builder = builder.add_extension(x509.SubjectAlternativeName(names), critical=False)
     cert = builder.sign(ca_key, hashes.SHA256())
     return (
         cert.public_bytes(serialization.Encoding.PEM).decode(),

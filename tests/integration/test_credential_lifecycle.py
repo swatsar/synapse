@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import multiprocessing as mp
 import os
-from types import SimpleNamespace
+from contextlib import asynccontextmanager
 
 import pytest
 
@@ -18,37 +18,43 @@ from synapse.llm.credentials.store import CredentialStore
 from synapse.llm.providers import activity as provider_activity
 
 
-def _make_store(db_path):
+@asynccontextmanager
+async def _open_store(db_path):
     store = CredentialStore()
     store.register_backend(
         EncryptedDatabaseSecretBackend(str(db_path), master_key="lifecycle-key"),
         make_default=True,
     )
-    return store
+    try:
+        yield store
+    finally:
+        await store.close()
 
 
 def _claim_worker(db_path, claims_path, token, binding, queue):
     os.environ["SYNAPSE_SECRET_KEY"] = "lifecycle-key"
-    store = _make_store(db_path)
     os.environ["SYNAPSE_STAGING_CLAIMS_PATH"] = str(claims_path)
-    result = asyncio.run(
-        claim_staged_secret(
-            store,
-            token,
-            purpose="provider_create",
-            principal_id="api-operator",
-            expected_binding=binding,
-        )
-    )
+
+    async def claim():
+        async with _open_store(db_path) as store:
+            return await claim_staged_secret(
+                store,
+                token,
+                purpose="provider_create",
+                principal_id="api-operator",
+                expected_binding=binding,
+            )
+
+    result = asyncio.run(claim())
     queue.put(result[0] if result else None)
 
 
 @pytest.fixture
-def staged(tmp_path, monkeypatch):
+async def staged(tmp_path, monkeypatch):
     monkeypatch.setenv("SYNAPSE_SECRET_KEY", "lifecycle-key")
     monkeypatch.setenv("SYNAPSE_STAGING_CLAIMS_PATH", str(tmp_path / "claims.sqlite3"))
-    store = _make_store(tmp_path / "credentials.sqlite3")
-    return store, tmp_path
+    async with _open_store(tmp_path / "credentials.sqlite3") as store:
+        yield store, tmp_path
 
 
 @pytest.mark.asyncio
@@ -92,14 +98,15 @@ async def test_staged_secret_survives_a_credential_store_restart(staged, tmp_pat
         store, "sk-restart", purpose="provider_create", principal_id="api-operator"
     )
 
-    restarted = _make_store(tmp_path / "credentials.sqlite3")
-    result = await claim_staged_secret(
-        restarted,
-        staged_secret.token,
-        purpose="provider_create",
-        principal_id="api-operator",
-        expected_binding=staged_secret.credential_binding,
-    )
+    await store.close()
+    async with _open_store(tmp_path / "credentials.sqlite3") as restarted:
+        result = await claim_staged_secret(
+            restarted,
+            staged_secret.token,
+            purpose="provider_create",
+            principal_id="api-operator",
+            expected_binding=staged_secret.credential_binding,
+        )
 
     assert result is not None and result[0] == "sk-restart"
 

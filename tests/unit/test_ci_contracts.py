@@ -46,6 +46,34 @@ def test_worker_returns_plain_json(tmp_path):
     assert result["success"] and result["result"]["answer"] == [42, "тест"]
 
 
+def test_leaf_certificate_names_and_usage(tmp_path):
+    from ipaddress import ip_address
+
+    from cryptography import x509
+    from cryptography.x509.oid import ExtendedKeyUsageOID
+    from synapse.node.certs import generate_ca, issue_leaf
+
+    ca = generate_ca(tmp_path / "ca.pem")
+
+    def issue(client, hosts=()):
+        pem, _ = issue_leaf(*ca, common_name="node", tenant_id="tenant", client=client, hosts=hosts)
+        return x509.load_pem_x509_certificate(pem.encode()).extensions
+
+    client = issue(True)
+    with pytest.raises(x509.ExtensionNotFound):
+        client.get_extension_for_class(x509.SubjectAlternativeName)
+    assert list(client.get_extension_for_class(x509.ExtendedKeyUsage).value) == [
+        ExtendedKeyUsageOID.CLIENT_AUTH
+    ]
+    server = issue(False, ("localhost", "127.0.0.1", "::1"))
+    names = server.get_extension_for_class(x509.SubjectAlternativeName).value
+    assert names.get_values_for_type(x509.DNSName) == ["localhost"]
+    assert names.get_values_for_type(x509.IPAddress) == [ip_address("127.0.0.1"), ip_address("::1")]
+    assert list(server.get_extension_for_class(x509.ExtendedKeyUsage).value) == [
+        ExtendedKeyUsageOID.SERVER_AUTH
+    ]
+
+
 def test_node_rejects_non_https_before_io(monkeypatch):
     import ssl
     from synapse.node import daemon

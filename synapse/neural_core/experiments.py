@@ -21,10 +21,10 @@ import os
 import random
 import sys
 import time
-from urllib.parse import urlsplit
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 import torch
 import torch.nn.functional as F
@@ -117,7 +117,9 @@ def _download_to_cache(
     temp_path = path.with_suffix(path.suffix + ".part")
     digest = hashlib.sha256()
     size = 0
-    with httpx.stream("GET", url, headers=headers, timeout=timeout, follow_redirects=True) as response:
+    with httpx.stream(
+        "GET", url, headers=headers, timeout=timeout, follow_redirects=True
+    ) as response:
         response.raise_for_status()
         if byte_range is not None and response.status_code != 206:
             raise RuntimeError(

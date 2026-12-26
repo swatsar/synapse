@@ -3,6 +3,9 @@ description: Install the project for isolated workers and prefetch the Python ca
 runs:
   using: composite
   steps:
+    - name: Isolate test workspaces from the runner checkout
+      shell: bash
+      run: echo "PYTEST_ADDOPTS=--basetemp=$RUNNER_TEMP/synapse-tests" >> "$GITHUB_ENV"
     - name: Install CPU PyTorch and test dependencies
       shell: bash
       run: |

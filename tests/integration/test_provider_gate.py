@@ -48,6 +48,8 @@ def gated(monkeypatch, tmp_path):
     monkeypatch.setattr(
         "synapse.api.invocation_service.get_invocation_service", lambda: service
     )
+    # Each case needs its own request budget on the shared test app.
+    app.state.rate_limiter.reset()
     return service, TestClient(app)
 
 

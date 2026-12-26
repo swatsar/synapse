@@ -305,7 +305,10 @@ class CoreAgentStore:
             db = self._connect()
             total = int(
                 # Only fixed predicates are joined. All values are bound.
-                db.execute(f"SELECT COUNT(*) FROM core_agents WHERE {where}", params).fetchone()[0]  # nosec B608
+                db.execute(
+                    f"SELECT COUNT(*) FROM core_agents WHERE {where}",  # nosec B608
+                    params,
+                ).fetchone()[0]
             )
             rows = db.execute(
                 # Only fixed predicates are joined. All values are bound.

@@ -547,7 +547,8 @@ class HorizonStore:
             total = int(
                 db.execute(
                     # Only fixed predicates are joined. All values are bound.
-                    f"SELECT COUNT(*) FROM horizon_sessions WHERE {where}", params  # nosec B608
+                    f"SELECT COUNT(*) FROM horizon_sessions WHERE {where}",  # nosec B608
+                    params,
                 ).fetchone()[0]
             )
             rows = db.execute(

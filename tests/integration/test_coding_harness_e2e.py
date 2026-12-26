@@ -1,8 +1,10 @@
 """Real coding workflow E2E: find → propose → approve → apply → test → verify."""
 from __future__ import annotations
 
+import gc
 import hashlib
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from fastapi.testclient import TestClient
@@ -54,9 +56,17 @@ def build(workspace: Path):
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
+def standalone_workspace():
+    # An in-checkout pytest basetemp would inherit the developer's Git status.
+    with TemporaryDirectory(prefix="synapse-coding-") as directory:
+        yield Path(directory)
+        # Release cyclic sqlite3 connections before Windows removes the workspace.
+        gc.collect()
+
+
+@pytest.fixture
+def env(standalone_workspace, monkeypatch):
+    workspace = standalone_workspace
     repo = make_repo(workspace)
     service, store, checkpoints = build(workspace)
     monkeypatch.setattr(
