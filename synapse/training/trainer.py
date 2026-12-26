@@ -5,6 +5,10 @@ claiming that dataset export equals training. It loads a frozen base model,
 wraps it with PEFT LoRA, performs optimizer/backprop steps, saves an adapter,
 and reloads it for a forward-pass smoke. QLoRA is rejected unless the optional
 bitsandbytes runtime is installed and explicitly requested.
+
+``init_adapter_path`` continues training from an existing LoRA candidate
+instead of creating a fresh adapter. This is the controlled sequential arm
+used by the replay/forgetting ablation; the parent adapter is never modified.
 """
 from __future__ import annotations
 
@@ -442,6 +446,7 @@ def train_lora(
     steps: int = 1,
     max_length: int = 256,
     learning_rate: float = 2e-4,
+    max_grad_norm: float | None = None,
     mode: str = "lora",
     require_gpu: bool = True,
     micro_batch_size: int | None = None,
@@ -455,8 +460,10 @@ def train_lora(
     p116_class_focused: bool = False,
     p116_alpha: float = 0.8,
     p116_checkpoints: tuple[int, ...] = (2, 5, 10),
+    init_adapter_path: str | Path | None = None,
     should_cancel: Callable[[], bool] | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    seed: int | None = None,
 ) -> TrainingRunEvidence:
     """Run real LoRA training and return machine-checkable evidence.
 
@@ -465,8 +472,21 @@ def train_lora(
     between optimizer steps/expensive phases for cooperative cancellation by
     the HTTP job runner. ``progress_callback`` receives coarse progress events
     that the UI can poll; neither hook changes what the adapter learns.
+
+    ``seed`` makes one training run reproducible and lets two sequential arms
+    start from the same RNG state; ``None`` preserves the previous behaviour.
     """
     import uuid
+
+    if seed is not None:
+        try:
+            from transformers import set_seed
+
+            set_seed(int(seed))
+        except Exception:
+            import torch
+
+            torch.manual_seed(int(seed))
 
     started = time.monotonic()
 
@@ -485,6 +505,17 @@ def train_lora(
     base_path = Path(base_model).expanduser().resolve()
     output_path = Path(output_dir).expanduser().resolve()
     base_hash = _sha256_tree(base_path) if base_path.is_dir() else ""
+    init_path = (
+        Path(init_adapter_path).expanduser().resolve()
+        if init_adapter_path else None
+    )
+    if init_path is not None and not init_path.is_dir():
+        return TrainingRunEvidence(
+            status="blocked", run_id=run_id, base_model=str(base_path),
+            base_model_hash=base_hash, snapshot_id=snapshot.snapshot_id,
+            snapshot_manifest_hash=snapshot.manifest_hash, adapter_path=None,
+            blockers=("init_adapter_not_found",), mode=mode,
+        )
 
     def _cancelled_evidence() -> TrainingRunEvidence:
         return TrainingRunEvidence(
@@ -553,6 +584,21 @@ def train_lora(
         str(base_path), local_files_only=True, dtype=dtype,
     ).to(device)
     model.config.use_cache = False
+    if init_path is not None:
+        try:
+            model = PeftModel.from_pretrained(model, str(init_path), is_trainable=True)
+        except Exception as exc:
+            del model
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            return TrainingRunEvidence(
+                status="blocked", run_id=run_id, base_model=str(base_path),
+                base_model_hash=base_hash, snapshot_id=snapshot.snapshot_id,
+                snapshot_manifest_hash=snapshot.manifest_hash, adapter_path=None,
+                blockers=("init_adapter_load_failed",), mode=mode, error=str(exc),
+            )
+        model.config.use_cache = False
     chat_examples: list[dict[str, Any]] = []
     if chat_template:
         for record in records:
@@ -623,16 +669,17 @@ def train_lora(
         _behavior_score(model, tokenizer, behavioral_probes, device=device)
         if behavioral_probes else None
     )
-    target_modules = ["q_proj", "v_proj"]
-    available_names = {name.rsplit(".", 1)[-1] for name, _ in model.named_modules()}
-    target_modules = [name for name in target_modules if name in available_names]
-    if not target_modules:
-        raise RuntimeError("could not identify q_proj/v_proj LoRA target modules")
-    peft_config = LoraConfig(
-        r=8, lora_alpha=16, lora_dropout=0.05, bias="none",
-        task_type=TaskType.CAUSAL_LM, target_modules=target_modules,
-    )
-    model = get_peft_model(model, peft_config)
+    if init_path is None:
+        target_modules = ["q_proj", "v_proj"]
+        available_names = {name.rsplit(".", 1)[-1] for name, _ in model.named_modules()}
+        target_modules = [name for name in target_modules if name in available_names]
+        if not target_modules:
+            raise RuntimeError("could not identify q_proj/v_proj LoRA target modules")
+        peft_config = LoraConfig(
+            r=8, lora_alpha=16, lora_dropout=0.05, bias="none",
+            task_type=TaskType.CAUSAL_LM, target_modules=target_modules,
+        )
+        model = get_peft_model(model, peft_config)
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total = sum(p.numel() for p in model.parameters())
 
@@ -672,6 +719,7 @@ def train_lora(
     model.train()
     diagnostics: dict[str, Any] = {
         "format": "chat_template" if chat_template else "raw",
+        "init_adapter_path": str(init_path) if init_path else None,
         "examples": len(records),
         "supervised_tokens": (
             sum(item["supervised_tokens"] for item in chat_examples) if chat_template else None
@@ -793,6 +841,9 @@ def train_lora(
                 diagnostics["nonzero_grad_counts"].append(
                     int(sum(int((g.detach() != 0).sum().item()) for g in grads))
                 )
+            if max_grad_norm is not None and trainable_params:
+                # optional gradient clipping for stability; does not change data/targets
+                torch.nn.utils.clip_grad_norm_(trainable_params, float(max_grad_norm))
             optimizer.step()
             diagnostics["lora_delta_norms"].append(round(float(torch.stack([
                 (p.detach().float() - initial.detach().float()).norm()

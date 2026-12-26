@@ -1,4 +1,5 @@
 """HTTP controls for verified dataset snapshots and real training preflight/run."""
+
 from __future__ import annotations
 
 import asyncio
@@ -17,9 +18,7 @@ from synapse.training import TrainingRunEvidence, check_training_preflight, trai
 from synapse.training.adapters import (
     discover_promoted_adapter,
     list_adapters,
-    pin_adapter,
     read_pin,
-    unpin_adapter,
 )
 from synapse.training.jobs import TrainingJobs
 from synapse.training.locking import TrainingLock
@@ -57,6 +56,15 @@ class TrainingRequest(BaseModel):
     require_gpu: bool = True
 
 
+def _load_snapshot(snapshot_id: str):
+    try:
+        return _snapshots().load(snapshot_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Dataset snapshot not found") from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=f"Dataset snapshot is invalid: {exc}") from exc
+
+
 def _resolve_model(model_id: str) -> str:
     manifest = get_model_registry().get(model_id)
     if manifest is None:
@@ -69,7 +77,8 @@ def _resolve_model(model_id: str) -> str:
 def _active_model_path() -> str | None:
     try:
         manifests = [
-            manifest for manifest in get_model_registry().list()
+            manifest
+            for manifest in get_model_registry().list()
             if manifest.status == "downloaded" and manifest.local_path
         ]
     except Exception:
@@ -95,7 +104,10 @@ async def _create_snapshot_impl(request: SnapshotRequest) -> dict[str, Any]:
     store = _experience_store()
     try:
         snapshot = _snapshots().create(
-            store, seed=request.seed, train_ratio=request.train_ratio, dev_ratio=request.dev_ratio,
+            store,
+            seed=request.seed,
+            train_ratio=request.train_ratio,
+            dev_ratio=request.dev_ratio,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -122,29 +134,22 @@ async def create_snapshot(
 @router.post("/preflight")
 async def training_preflight(request: TrainingRequest) -> dict[str, Any]:
     base_model = _resolve_model(request.model_id)
-    try:
-        snapshot = _snapshots().load(request.snapshot_id)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="Dataset snapshot not found") from exc
-    result = check_training_preflight(snapshot=snapshot, base_model=base_model, require_gpu=request.require_gpu)
+    snapshot = _load_snapshot(request.snapshot_id)
+    result = check_training_preflight(
+        snapshot=snapshot, base_model=base_model, require_gpu=request.require_gpu
+    )
     return result.to_dict()
 
 
 async def _run_training_impl(request: TrainingRequest) -> dict[str, Any]:
     base_model = _resolve_model(request.model_id)
-    try:
-        snapshot = _snapshots().load(request.snapshot_id)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="Dataset snapshot not found") from exc
+    snapshot = _load_snapshot(request.snapshot_id)
     lock = TrainingLock(_workspace() / ".synapse" / "training.lock")
     if not lock.acquire():
         # Return the same evidence contract as a rejected run instead of
         # queueing a second full training job behind the autonomous loop.
         base_path = Path(base_model)
-        base_hash = (
-            await asyncio.to_thread(_sha256_tree, base_path)
-            if base_path.is_dir() else ""
-        )
+        base_hash = await asyncio.to_thread(_sha256_tree, base_path) if base_path.is_dir() else ""
         blocked = TrainingRunEvidence(
             status="blocked",
             run_id=f"train_{uuid.uuid4().hex}",
@@ -277,9 +282,11 @@ async def _gated_training_invoke(
         code = (
             403
             if result.status in (InvocationStatus.DENIED, InvocationStatus.APPROVAL_REQUIRED)
-            else 404 if result.status is InvocationStatus.NOT_FOUND
-            else 409 if result.status is InvocationStatus.CONFLICT
-            else 502
+            else (
+                404
+                if result.status is InvocationStatus.NOT_FOUND
+                else 409 if result.status is InvocationStatus.CONFLICT else 502
+            )
         )
         raise HTTPException(status_code=code, detail=detail)
     return {**(result.result or {}), "invocation_receipt": result.receipt}
@@ -323,7 +330,10 @@ async def activate_newest_adapter(
 # Background training jobs: progress, status, cancellation
 # ----------------------------------------------------------------------
 def _blocked_evidence(
-    *, base_model: str, snapshot: Any, mode: str,
+    *,
+    base_model: str,
+    snapshot: Any,
+    mode: str,
 ) -> TrainingRunEvidence:
     base_path = Path(base_model)
     base_hash = _sha256_tree(base_path) if base_path.is_dir() else ""
@@ -343,10 +353,7 @@ def _blocked_evidence(
 async def _start_training_job_impl(request: TrainingRequest) -> dict[str, Any]:
     """Queue a real training run and return immediately with a job id."""
     base_model = _resolve_model(request.model_id)
-    try:
-        snapshot = _snapshots().load(request.snapshot_id)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="Dataset snapshot not found") from exc
+    snapshot = _load_snapshot(request.snapshot_id)
     jobs = TrainingJobs(_workspace())
     for existing in jobs.list(limit=50):
         if existing.get("status") in {"queued", "running"}:
@@ -363,9 +370,13 @@ async def _start_training_job_impl(request: TrainingRequest) -> dict[str, Any]:
     def runner(run_id: str, cancel_event, progress) -> dict[str, Any]:
         lock = TrainingLock(_workspace() / ".synapse" / "training.lock")
         if not lock.acquire():
-            return {"training": _blocked_evidence(
-                base_model=base_model, snapshot=snapshot, mode=request.mode,
-            ).to_dict()}
+            return {
+                "training": _blocked_evidence(
+                    base_model=base_model,
+                    snapshot=snapshot,
+                    mode=request.mode,
+                ).to_dict()
+            }
         store = _experience_store()
         try:
             result = train_lora(
@@ -423,8 +434,10 @@ async def start_training_job(
 
 @router.get("/runs")
 async def list_training_jobs(limit: int = 20) -> dict[str, Any]:
-    return {"jobs": TrainingJobs(_workspace()).list(limit=limit),
-            "protocol_version": PROTOCOL_VERSION}
+    return {
+        "jobs": TrainingJobs(_workspace()).list(limit=limit),
+        "protocol_version": PROTOCOL_VERSION,
+    }
 
 
 @router.get("/runs/{run_id}")

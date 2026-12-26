@@ -5,15 +5,14 @@ launch an installed CLI only when explicitly enabled, keep the workspace
 scoped, parse JSONL events losslessly enough for an execution receipt, and
 return unavailable/failed outcomes instead of synthetic success.
 """
+
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import os
 import shutil
 import signal
-import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -95,9 +94,20 @@ def _write_authorized(request: HarnessRequest, workspace: Path, write_enabled: b
 def _safe_env() -> dict[str, str]:
     """Pass only non-secret process settings; CLIs resolve auth themselves."""
     allowed = {
-        "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "TEMP", "TMP",
-        "HOME", "USERPROFILE", "LANG", "LC_ALL", "COMSPEC", "CODEX_HOME",
-        "CLAUDE_CONFIG_DIR", "NO_COLOR",
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "HOME",
+        "USERPROFILE",
+        "LANG",
+        "LC_ALL",
+        "COMSPEC",
+        "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "NO_COLOR",
     }
     return {key: value for key, value in os.environ.items() if key in allowed}
 
@@ -120,7 +130,11 @@ def _normalize_command(value: Any) -> list[str]:
     """Normalize a persisted/explicit command override to a non-empty argv list."""
     if isinstance(value, str) and value.strip():
         return [value.strip()]
-    if isinstance(value, (list, tuple)) and value and all(isinstance(item, str) and item.strip() for item in value):
+    if (
+        isinstance(value, (list, tuple))
+        and value
+        and all(isinstance(item, str) and item.strip() for item in value)
+    ):
         return [item.strip() for item in value]
     return []
 
@@ -161,8 +175,13 @@ async def _terminate_process(process: asyncio.subprocess.Process) -> None:
     if os.name == "nt":
         # Terminate descendants too; the CLI may spawn a model/helper process.
         killer = await asyncio.create_subprocess_exec(
-            "taskkill", "/PID", str(process.pid), "/T", "/F",
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            "taskkill",
+            "/PID",
+            str(process.pid),
+            "/T",
+            "/F",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
         )
         await killer.wait()
     else:
@@ -183,25 +202,39 @@ class ExternalCliHarness(HarnessAdapter):
 
     command: str = ""
 
-    def __init__(self, *, executable: str | None = None, enabled: bool | None = None,
-                 timeout_seconds: float | None = None, write_enabled: bool | None = None,
-                 command: list[str] | tuple[str, ...] | str | None = None):
+    def __init__(
+        self,
+        *,
+        executable: str | None = None,
+        enabled: bool | None = None,
+        timeout_seconds: float | None = None,
+        write_enabled: bool | None = None,
+        command: list[str] | tuple[str, ...] | str | None = None,
+    ):
         self.executable = executable or self.command
         configured: dict[str, Any] = {}
         try:
             from synapse.integrations.control_plane import get_control_plane
+
             configured = get_control_plane().executor_config().get(self.name, {})
         except (OSError, TypeError, ValueError):
             configured = {}
         # Explicit constructor arguments win over the persisted control-plane
         # config; the persisted values only fill what was not passed so that a
         # test or a chat run can never be silently escalated or downgraded.
-        self.enabled = bool(enabled) if enabled is not None else bool(configured.get("enabled", _enabled()))
+        self.enabled = (
+            bool(enabled) if enabled is not None else bool(configured.get("enabled", _enabled()))
+        )
         self.timeout_seconds = float(
-            timeout_seconds if timeout_seconds is not None
+            timeout_seconds
+            if timeout_seconds is not None
             else configured.get("timeout_seconds", 120.0)
         )
-        self.write_enabled = bool(write_enabled) if write_enabled is not None else bool(configured.get("write_enabled", False))
+        self.write_enabled = (
+            bool(write_enabled)
+            if write_enabled is not None
+            else bool(configured.get("write_enabled", False))
+        )
         # An explicit argv (for example [node, codex.js] for npm-wrapped CLIs)
         # overrides plain executable resolution; persisted config applies only
         # when the caller did not pass an explicit command.
@@ -215,17 +248,27 @@ class ExternalCliHarness(HarnessAdapter):
 
     async def execute(self, request: HarnessRequest) -> HarnessResult:
         if not self.enabled:
-            return HarnessResult(False, error=f"harness {self.name} is not configured; set SYNAPSE_EXECUTORS_ENABLED=1 for opt-in")
+            return HarnessResult(
+                False,
+                error=f"harness {self.name} is not configured; set SYNAPSE_EXECUTORS_ENABLED=1 for opt-in",
+            )
         workspace = _workspace(request)
         if workspace is None:
-            return HarnessResult(False, error="executor workspace_root is required and must be an existing directory")
+            return HarnessResult(
+                False, error="executor workspace_root is required and must be an existing directory"
+            )
         if not _write_authorized(request, workspace, self.write_enabled):
-            return HarnessResult(False, error="write mode requires explicit write_confirmation and workspace_scope containing workspace_root")
+            return HarnessResult(
+                False,
+                error="write mode requires explicit write_confirmation and workspace_scope containing workspace_root",
+            )
         prefix = list(self.command_argv)
         if not prefix:
             executable = shutil.which(self.executable)
             if executable is None:
-                return HarnessResult(False, error=f"executor executable not found: {self.executable}")
+                return HarnessResult(
+                    False, error=f"executor executable not found: {self.executable}"
+                )
             prefix = [executable]
         if os.name == "nt" and prefix[0].lower().endswith((".cmd", ".bat")):
             if request.metadata.get("managed_agent"):
@@ -255,7 +298,13 @@ class ExternalCliHarness(HarnessAdapter):
             return HarnessResult(
                 False,
                 error=f"executor timed out after {self.timeout_seconds:g}s",
-                receipt={"status": "timed_out", "argv": argv[0:2], "workspace": str(workspace)},
+                receipt={
+                    "status": "timed_out",
+                    "verified": False,
+                    "protocol_version": PROTOCOL_VERSION,
+                    "argv": argv[0:2],
+                    "workspace": str(workspace),
+                },
             )
         except (OSError, asyncio.CancelledError) as exc:
             if process is not None:
@@ -270,20 +319,33 @@ class ExternalCliHarness(HarnessAdapter):
         duration_ms = round((asyncio.get_running_loop().time() - started) * 1000, 2)
         receipt = {
             "status": "completed" if process.returncode == 0 else "failed",
+            "verified": False,
+            "protocol_version": PROTOCOL_VERSION,
             "executor": self.name,
             "returncode": process.returncode,
             "duration_ms": duration_ms,
             "workspace": str(workspace),
             "write_enabled": self.write_enabled,
-            "write_authorized": self.write_enabled and request.metadata.get("write_confirmation") is True,
+            "write_authorized": self.write_enabled
+            and request.metadata.get("write_confirmation") is True,
             "event_count": len(events),
             "stderr_present": bool(stderr),
             "argv": argv[0:2],
         }
         if process.returncode != 0:
-            return HarnessResult(False, output=output, error=(stderr.strip() or f"executor exited with code {process.returncode}"), events=events, receipt=receipt)
+            return HarnessResult(
+                False,
+                output=output,
+                error=(stderr.strip() or f"executor exited with code {process.returncode}"),
+                events=events,
+                receipt=receipt,
+            )
         if not output:
-            return HarnessResult(False, error="executor returned no final message", events=events, receipt=receipt)
+            return HarnessResult(
+                False, error="executor returned no final message", events=events, receipt=receipt
+            )
+        receipt["verified"] = True
+        receipt["verified_scope"] = "execution_receipt"
         return HarnessResult(True, output=output, events=events, receipt=receipt)
 
 
@@ -297,8 +359,15 @@ class CodexHarness(ExternalCliHarness):
         # and provider auth the operator already configured for the CLI.
         # Dropping it downgrades every run to untrusted/read-only on Windows.
         argv = [
-            *prefix, "exec", "--json", "--ephemeral", "--skip-git-repo-check",
-            "--sandbox", sandbox, "--cd", str(workspace),
+            *prefix,
+            "exec",
+            "--json",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--sandbox",
+            sandbox,
+            "--cd",
+            str(workspace),
         ]
         model = request.metadata.get("model")
         if isinstance(model, str) and model.strip():
@@ -318,10 +387,21 @@ class ClaudeCodeHarness(ExternalCliHarness):
         permission_mode = "acceptEdits" if self.write_enabled else "dontAsk"
         managed = request.metadata.get("managed_agent")
         argv = [
-            *prefix, "-p", *([] if managed else [request.prompt]), "--output-format", "stream-json", "--verbose",
-            "--no-session-persistence", "--safe-mode", "--strict-mcp-config",
-            "--permission-mode", permission_mode, "--tools", tools,
-            "--add-dir", str(workspace),
+            *prefix,
+            "-p",
+            *([] if managed else [request.prompt]),
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--no-session-persistence",
+            "--safe-mode",
+            "--strict-mcp-config",
+            "--permission-mode",
+            permission_mode,
+            "--tools",
+            tools,
+            "--add-dir",
+            str(workspace),
         ]
         model = request.metadata.get("model")
         if isinstance(model, str) and model.strip():
@@ -342,7 +422,14 @@ class AgentZeroHarness(UnconfiguredHarness):
 
 
 __all__ = [
-    "HarnessRequest", "HarnessResult", "HarnessAdapter", "UnconfiguredHarness",
-    "ExternalCliHarness", "CodexHarness", "ClaudeCodeHarness", "HermesHarness",
-    "AgentZeroHarness", "parse_jsonl",
+    "HarnessRequest",
+    "HarnessResult",
+    "HarnessAdapter",
+    "UnconfiguredHarness",
+    "ExternalCliHarness",
+    "CodexHarness",
+    "ClaudeCodeHarness",
+    "HermesHarness",
+    "AgentZeroHarness",
+    "parse_jsonl",
 ]

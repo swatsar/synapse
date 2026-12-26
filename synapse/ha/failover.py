@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin
 
@@ -55,7 +56,9 @@ class HaManager:
                 import httpx
 
                 async with httpx.AsyncClient(timeout=self.health_timeout) as client:
-                    resp = await client.get(urljoin(node.endpoint.rstrip("/") + "/", node.health_path.lstrip("/")))
+                    resp = await client.get(
+                        urljoin(node.endpoint.rstrip("/") + "/", node.health_path.lstrip("/"))
+                    )
                 healthy = resp.status_code < 500
             except Exception:
                 healthy = False
@@ -72,7 +75,9 @@ class HaManager:
         return healthy
 
     async def check_all(self) -> None:
-        await asyncio.gather(*(self.check_node(n) for n in list(self._nodes.values())), return_exceptions=True)
+        await asyncio.gather(
+            *(self.check_node(n) for n in list(self._nodes.values())), return_exceptions=True
+        )
 
     def healthy_nodes(self) -> list[HaNode]:
         return [n for n in self._nodes.values() if n.status == "healthy" and not n.draining]
@@ -101,7 +106,9 @@ class HaManager:
         node.status = "healthy"
         return True
 
-    async def quorum_update(self, key: str, value: Any, *, nodes: list[HaNode] | None = None) -> dict[str, Any]:
+    async def quorum_update(
+        self, key: str, value: Any, *, nodes: list[HaNode] | None = None
+    ) -> dict[str, Any]:
         """Require a majority of nodes to acknowledge an update.
 
         This is a lightweight quorum gate for state changes. A production
@@ -117,7 +124,13 @@ class HaManager:
             if ok:
                 acks += 1
         if acks >= required:
-            return {"status": "committed", "key": key, "value": value, "quorum": required, "acknowledged": acks}
+            return {
+                "status": "committed",
+                "key": key,
+                "value": value,
+                "quorum": required,
+                "acknowledged": acks,
+            }
         return {"status": "rejected", "key": key, "quorum": required, "acknowledged": acks}
 
     async def rolling_update(self, node_id: str, *, wait_seconds: float = 0.0) -> dict[str, Any]:
@@ -137,6 +150,9 @@ def get_ha_manager() -> HaManager:
     global _HA
     if _HA is None:
         _HA = HaManager()
-        local = HaNode(node_id=os.getenv("SYNAPSE_NODE_ID", "local-node"), endpoint=os.getenv("SYNAPSE_PUBLIC_URL"))
+        local = HaNode(
+            node_id=os.getenv("SYNAPSE_NODE_ID", "local-node"),
+            endpoint=os.getenv("SYNAPSE_PUBLIC_URL"),
+        )
         _HA.register(local)
     return _HA

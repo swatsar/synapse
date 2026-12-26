@@ -216,11 +216,7 @@ async def _llm_route_execute(
     if local_only_enabled():
         requirements["local_only"] = True
     # Never let a client smuggle credentials or provider options into the call.
-    params = {
-        key: value
-        for key, value in raw_params.items()
-        if key in _ALLOWED_LLM_PARAMS
-    }
+    params = {key: value for key, value in raw_params.items() if key in _ALLOWED_LLM_PARAMS}
 
     # Resolve the route before any outbound call so local-only and cost policy
     # can block it while the decision is still cheap and reversible.
@@ -292,9 +288,11 @@ async def _llm_route_execute(
         credential_revision=str(profile.metadata.get("revision", "1")) if profile else None,
         local_only=local_only_enabled(),
         budget_id=(reservation.budget_id if reservation else None),
-        deadline_seconds=request.deadline.timestamp() - datetime.now(UTC).timestamp()
-        if request.deadline
-        else None,
+        deadline_seconds=(
+            request.deadline.timestamp() - datetime.now(UTC).timestamp()
+            if request.deadline
+            else None
+        ),
         trace_id=request.trace_id,
     )
 
@@ -393,6 +391,7 @@ async def _llm_route_execute(
         "protocol_version": PROTOCOL_VERSION,
     }
 
+
 def _validate_provider_endpoint(base_url: str | None, local_only: bool) -> str | None:
     """Reject arbitrary endpoints and DNS/address tricks before any secret is sent."""
     from ipaddress import ip_address
@@ -457,8 +456,10 @@ async def _provider_secret(
         secret = claimed[0]
     if "api_key" in params:
         return None, "raw api_key is not accepted in invocation parameters"
-    if require_secret and params.get("auth_type", "api_key") != "none" and not (
-        secret or params.get("credential_ref")
+    if (
+        require_secret
+        and params.get("auth_type", "api_key") != "none"
+        and not (secret or params.get("credential_ref"))
     ):
         return None, "an authenticated provider requires a staged secret or credential_ref"
     return secret, None
@@ -638,9 +639,13 @@ async def _profile_update(request: InvocationRequest, service: Any | None = None
     profile = store.upsert_owner_profile(
         _owner_id(request),
         display_name=str(params.get("display_name", "")),
-        preferences=params.get("preferences") if isinstance(params.get("preferences"), dict) else None,
+        preferences=(
+            params.get("preferences") if isinstance(params.get("preferences"), dict) else None
+        ),
         projects=params.get("projects") if isinstance(params.get("projects"), list) else None,
-        allowed_tools=params.get("allowed_tools") if isinstance(params.get("allowed_tools"), list) else None,
+        allowed_tools=(
+            params.get("allowed_tools") if isinstance(params.get("allowed_tools"), list) else None
+        ),
     )
     return {"success": True, "profile": profile}
 
@@ -735,7 +740,8 @@ async def _goal_run(request: InvocationRequest, service: Any | None = None) -> d
     completed = {
         item.get("milestone_id")
         for item in goal["evidence"]
-        if isinstance(item, dict) and item.get("verification", {}).get("decision") == "confirmed_success"
+        if isinstance(item, dict)
+        and item.get("verification", {}).get("decision") == "confirmed_success"
     }
     ready = [
         milestone
@@ -757,9 +763,7 @@ async def _goal_run(request: InvocationRequest, service: Any | None = None) -> d
             "status": "denied",
             "error": f"unsupported milestone action: {action_key}",
         }
-    needed_capability = (
-        "computer:inspect" if action_key == "computer/inspect" else "code:analyze"
-    )
+    needed_capability = "computer:inspect" if action_key == "computer/inspect" else "code:analyze"
     if needed_capability not in request.principal.capabilities:
         return {
             "success": False,
@@ -858,7 +862,9 @@ def _project_stable_id(prefix: str, owner: str, digest: str) -> str:
     return f"{prefix}_{token}"
 
 
-async def _project_analyze(request: InvocationRequest, service: Any | None = None) -> dict[str, Any]:
+async def _project_analyze(
+    request: InvocationRequest, service: Any | None = None
+) -> dict[str, Any]:
     """Analyse an allowed folder with resumable, durable workflow state.
 
     Project snapshot, analysis run, memory record, goal record and invocation
@@ -882,9 +888,9 @@ async def _project_analyze(request: InvocationRequest, service: Any | None = Non
     store = _personal_store(service)
     if store is None:
         return {"success": False, "status": "unavailable", "error": "personal store is unavailable"}
-    workspace_root = Path(
-        getattr(service, "workspace_root", None) or Path.cwd()
-    ).expanduser().resolve()
+    workspace_root = (
+        Path(getattr(service, "workspace_root", None) or Path.cwd()).expanduser().resolve()
+    )
     params = request.params
     target = Path(str(params.get("target_dir") or workspace_root)).expanduser()
     if not target.is_absolute():
@@ -898,7 +904,8 @@ async def _project_analyze(request: InvocationRequest, service: Any | None = Non
     )
     try:
         summary, snapshot = analyze_with_snapshot(
-            target, workspace_root,
+            target,
+            workspace_root,
             include_git=bool(params.get("include_git", False)),
             project_id=project_id,
         )
@@ -917,7 +924,8 @@ async def _project_analyze(request: InvocationRequest, service: Any | None = Non
     # new snapshot version, never a stale result attributed to new files.
     try:
         _, fresh_snapshot = analyze_with_snapshot(
-            target, workspace_root,
+            target,
+            workspace_root,
             include_git=bool(params.get("include_git", False)),
             project_id=project_id,
         )
@@ -926,13 +934,16 @@ async def _project_analyze(request: InvocationRequest, service: Any | None = Non
     if fresh_snapshot.digest != snapshot.digest:
         if existing is not None:
             store.update_project_analysis(
-                analysis_id, {"status": "snapshot_changed", "error": "files_changed_during_analysis"},
+                analysis_id,
+                {"status": "snapshot_changed", "error": "files_changed_during_analysis"},
                 "snapshot_changed",
             )
         return {
-            "success": False, "status": "snapshot_changed",
+            "success": False,
+            "status": "snapshot_changed",
             "error": "project files changed during analysis; retry to create a new snapshot",
-            "analysis_id": analysis_id, "protocol_version": PROTOCOL_VERSION,
+            "analysis_id": analysis_id,
+            "protocol_version": PROTOCOL_VERSION,
         }
 
     previous = store.latest_project_analysis(owner, str(target))
@@ -945,19 +956,23 @@ async def _project_analyze(request: InvocationRequest, service: Any | None = Non
     changes = snapshot.changes_from(previous_snapshot)
 
     if existing is None:
-        existing = store.create_project_analysis({
-            "analysis_id": analysis_id, "owner_id": owner,
-            "tenant_id": request.principal.tenant_id,
-            "workspace_id": str(workspace_root), "target_dir": str(target),
-            "snapshot_digest": snapshot.digest, "snapshot": snapshot.to_dict(),
-            "project_id": project_id, "recipe_version": ANALYSIS_RECIPE_VERSION,
-            "workspace_path": snapshot.workspace_path,
-            "status": "scanning",
-        })
+        existing = store.create_project_analysis(
+            {
+                "analysis_id": analysis_id,
+                "owner_id": owner,
+                "tenant_id": request.principal.tenant_id,
+                "workspace_id": str(workspace_root),
+                "target_dir": str(target),
+                "snapshot_digest": snapshot.digest,
+                "snapshot": snapshot.to_dict(),
+                "project_id": project_id,
+                "recipe_version": ANALYSIS_RECIPE_VERSION,
+                "workspace_path": snapshot.workspace_path,
+                "status": "scanning",
+            }
+        )
 
-    semantic = await semantic_review(
-        summary, target, router=getattr(service, "omnirouter", None)
-    )
+    semantic = await semantic_review(summary, target, router=getattr(service, "omnirouter", None))
     summary = replace(summary, semantic_status=semantic["status"])
     # Owner context is assembled for downstream consumers (goals/coding) and
     # recorded as metadata; it never overrides system policy.
@@ -965,7 +980,8 @@ async def _project_analyze(request: InvocationRequest, service: Any | None = Non
 
     context_manager = PersonalContextManager(store)
     personal_ctx = context_manager.build_context(
-        principal=request.principal, workspace_root=str(workspace_root),
+        principal=request.principal,
+        workspace_root=str(workspace_root),
         active_project_id=project_id,
     )
     personal_assembly = context_manager.assemble(
@@ -981,31 +997,36 @@ async def _project_analyze(request: InvocationRequest, service: Any | None = Non
                 action_type="personal",
                 action_name="memory_create",
                 params={
-                    "memory_id": memory_id, "owner_id": owner,
+                    "memory_id": memory_id,
+                    "owner_id": owner,
                     "tenant_id": request.principal.tenant_id,
                     "workspace_id": str(workspace_root),
-                    "memory_type": "project", "content": summary.text,
-                    "provenance": "tool_observed", "source_identity": "project/analyze",
+                    "memory_type": "project",
+                    "content": summary.text,
+                    "provenance": "tool_observed",
+                    "source_identity": "project/analyze",
                     "source_context": {
-                        "target_dir": summary.root, "digest": snapshot.digest,
+                        "target_dir": summary.root,
+                        "digest": snapshot.digest,
                         "project_id": project_id,
                         "workspace_path": snapshot.workspace_path,
                         "recipe_version": ANALYSIS_RECIPE_VERSION,
                         "completeness": summary.completeness,
-                        "file_count": summary.file_count, "issue_count": len(summary.issues),
-                        "previous_analysis_id": (
-                            previous["analysis_id"] if previous else None
-                        ),
+                        "file_count": summary.file_count,
+                        "issue_count": len(summary.issues),
+                        "previous_analysis_id": (previous["analysis_id"] if previous else None),
                         "changed_files": changes,
                         "analysis_confidence": summary.analysis_confidence,
                         "observations": [item.__dict__ for item in summary.observations],
                     },
                     "confidence": summary.analysis_confidence,
                     "verification_status": "verified_inventory",
-                    "visibility": "private", "retention_policy": "workspace",
+                    "visibility": "private",
+                    "retention_policy": "workspace",
                 },
                 idempotency_key=f"project:{analysis_id}:memory",
-                task_id=request.task_id, trace_id=request.trace_id,
+                task_id=request.task_id,
+                trace_id=request.trace_id,
             )
         )
         if not memory_result.success:
@@ -1015,30 +1036,35 @@ async def _project_analyze(request: InvocationRequest, service: Any | None = Non
                 "memory_failed",
             )
             return {
-                "success": False, "status": "reconciliation_required",
-                "failed_step": "memory", "error": memory_result.error,
-                "analysis_id": analysis_id, "protocol_version": PROTOCOL_VERSION,
+                "success": False,
+                "status": "reconciliation_required",
+                "failed_step": "memory",
+                "error": memory_result.error,
+                "analysis_id": analysis_id,
+                "protocol_version": PROTOCOL_VERSION,
             }
         store.update_project_analysis(
             analysis_id,
-            {"status": "goal_pending", "memory_id": memory_id,
-             "memory_invocation_id": memory_result.invocation_id},
+            {
+                "status": "goal_pending",
+                "memory_id": memory_id,
+                "memory_invocation_id": memory_result.invocation_id,
+            },
             "memory_written",
         )
     else:
         memory_result = None
 
     if store.get_personal_goal(goal_id, owner) is None:
-        milestones = [
-            {**item, "analysis_id": analysis_id} for item in summary.milestones()
-        ]
+        milestones = [{**item, "analysis_id": analysis_id} for item in summary.milestones()]
         goal_result = await service.invoke(
             NestedRequest(
                 principal=request.principal,
                 action_type="personal",
                 action_name="goal_create",
                 params={
-                    "goal_id": goal_id, "owner_id": owner,
+                    "goal_id": goal_id,
+                    "owner_id": owner,
                     "description": str(
                         params.get("description")
                         or f"Развить проект {Path(summary.root).name}: investigation {snapshot.digest[:12]}"
@@ -1054,10 +1080,12 @@ async def _project_analyze(request: InvocationRequest, service: Any | None = Non
                     "constraints": [f"Доступ только к каталогу {summary.root}"],
                     "milestones": milestones,
                     "priority": str(params.get("priority", "medium")),
-                    "dependency_graph": {}, "budget_usd": 0,
+                    "dependency_graph": {},
+                    "budget_usd": 0,
                 },
                 idempotency_key=f"project:{analysis_id}:goal",
-                task_id=request.task_id, trace_id=request.trace_id,
+                task_id=request.task_id,
+                trace_id=request.trace_id,
             )
         )
         if not goal_result.success:
@@ -1067,15 +1095,21 @@ async def _project_analyze(request: InvocationRequest, service: Any | None = Non
                 "goal_failed",
             )
             return {
-                "success": False, "status": "reconciliation_required",
-                "failed_step": "goal", "error": goal_result.error,
-                "analysis_id": analysis_id, "memory_id": memory_id,
+                "success": False,
+                "status": "reconciliation_required",
+                "failed_step": "goal",
+                "error": goal_result.error,
+                "analysis_id": analysis_id,
+                "memory_id": memory_id,
                 "protocol_version": PROTOCOL_VERSION,
             }
         store.update_project_analysis(
             analysis_id,
-            {"status": "goal_written", "goal_id": goal_id,
-             "goal_invocation_id": goal_result.invocation_id},
+            {
+                "status": "goal_written",
+                "goal_id": goal_id,
+                "goal_invocation_id": goal_result.invocation_id,
+            },
             "goal_written",
         )
     else:
@@ -1098,16 +1132,20 @@ async def _project_analyze(request: InvocationRequest, service: Any | None = Non
         },
         "previous_analysis_id": previous["analysis_id"] if previous else None,
         "memory": {
-            "memory_id": memory_id, "success": True,
+            "memory_id": memory_id,
+            "success": True,
             "invocation_id": (
-                memory_result.invocation_id if memory_result
+                memory_result.invocation_id
+                if memory_result
                 else (existing or {}).get("memory_invocation_id")
             ),
         },
         "goal": {
-            "goal_id": goal_id, "success": True,
+            "goal_id": goal_id,
+            "success": True,
             "invocation_id": (
-                goal_result.invocation_id if goal_result
+                goal_result.invocation_id
+                if goal_result
                 else (existing or {}).get("goal_invocation_id")
             ),
         },
@@ -1115,20 +1153,21 @@ async def _project_analyze(request: InvocationRequest, service: Any | None = Non
         "protocol_version": PROTOCOL_VERSION,
     }
     store.update_project_analysis(
-        analysis_id, {"status": "complete", "result": result, "error": None},
+        analysis_id,
+        {"status": "complete", "result": result, "error": None},
         "analysis_completed",
     )
     return result
 
 
-async def _project_analysis_list(request: InvocationRequest, service: Any | None = None) -> dict[str, Any]:
+async def _project_analysis_list(
+    request: InvocationRequest, service: Any | None = None
+) -> dict[str, Any]:
     store = _personal_store(service)
     if store is None:
         return {"success": False, "status": "unavailable", "error": "personal store is unavailable"}
     target = request.params.get("target_dir")
-    analyses = store.list_project_analyses(
-        _owner_id(request), str(target) if target else None
-    )
+    analyses = store.list_project_analyses(_owner_id(request), str(target) if target else None)
     return {
         "success": True,
         "analyses": [
@@ -1143,9 +1182,9 @@ async def _project_analysis_list(request: InvocationRequest, service: Any | None
                 "updated_at": item["updated_at"],
                 "error": item["error"],
                 "summary": (item.get("result") or {}).get("summary"),
-                "semantic_status": (
-                    (item.get("result") or {}).get("semantic") or {}
-                ).get("status", "not_requested"),
+                "semantic_status": ((item.get("result") or {}).get("semantic") or {}).get(
+                    "status", "not_requested"
+                ),
             }
             for item in analyses
         ],
@@ -1153,7 +1192,9 @@ async def _project_analysis_list(request: InvocationRequest, service: Any | None
     }
 
 
-async def _project_milestone(request: InvocationRequest, service: Any | None = None) -> dict[str, Any]:
+async def _project_milestone(
+    request: InvocationRequest, service: Any | None = None
+) -> dict[str, Any]:
     """Perform one verifiable project milestone from a durable analysis."""
     from synapse.api.project_analysis import ProjectAnalysisDenied, analyze_with_snapshot
     from synapse.core.invocation import InvocationStatus
@@ -1167,32 +1208,45 @@ async def _project_milestone(request: InvocationRequest, service: Any | None = N
     kind = str(request.params.get("kind", ""))
     allowed = {"structure", "entry_points", "tests", "sources", "issues", "plan"}
     if kind not in allowed:
-        return {"success": False, "status": "denied", "error": f"unsupported milestone kind: {kind}"}
+        return {
+            "success": False,
+            "status": "denied",
+            "error": f"unsupported milestone kind: {kind}",
+        }
     workspace_root = Path(getattr(service, "workspace_root", Path.cwd())).expanduser().resolve()
     target = Path(analysis["target_dir"])
     try:
         summary, snapshot = analyze_with_snapshot(
-            target, workspace_root,
+            target,
+            workspace_root,
             project_id=analysis.get("project_id"),
         )
     except ProjectAnalysisDenied as exc:
         return {"success": False, "status": "denied", "error": str(exc)}
     if snapshot.digest != analysis["snapshot_digest"]:
         return {
-            "success": False, "status": "snapshot_changed",
+            "success": False,
+            "status": "snapshot_changed",
             "error": "project changed since analysis; re-run project/analyze",
         }
     evidence: dict[str, Any]
     if kind == "structure":
-        evidence = {"files": summary.files, "directories": summary.directory_count,
-                    "key_files": summary.key_files, "build_system": summary.build_system}
+        evidence = {
+            "files": summary.files,
+            "directories": summary.directory_count,
+            "key_files": summary.key_files,
+            "build_system": summary.build_system,
+        }
     elif kind == "entry_points":
         evidence = {"entry_points": summary.entry_points}
     elif kind == "tests":
         evidence = {"test_files": summary.test_files}
     elif kind == "sources":
-        evidence = {"modules": summary.modules, "import_edges": summary.import_edges,
-                    "observations": [item.__dict__ for item in summary.observations]}
+        evidence = {
+            "modules": summary.modules,
+            "import_edges": summary.import_edges,
+            "observations": [item.__dict__ for item in summary.observations],
+        }
     elif kind == "issues":
         evidence = {"issues": [item.__dict__ for item in summary.issues]}
     else:
@@ -1255,9 +1309,7 @@ async def _computer_inspect(request: InvocationRequest) -> dict[str, Any]:
     }
 
 
-async def _node_inspect(
-    request: InvocationRequest, service: Any | None = None
-) -> dict[str, Any]:
+async def _node_inspect(request: InvocationRequest, service: Any | None = None) -> dict[str, Any]:
     import os
     from datetime import UTC, datetime, timedelta
 
@@ -1265,7 +1317,11 @@ async def _node_inspect(
 
     authority = getattr(service, "node_authority", None)
     if authority is None:
-        return {"success": False, "status": "unavailable", "error": "node runtime is not configured"}
+        return {
+            "success": False,
+            "status": "unavailable",
+            "error": "node runtime is not configured",
+        }
     action_key = "node/system.inspect"
     capabilities = ("node:inspect",)
     try:
@@ -1309,9 +1365,7 @@ async def _node_inspect(
         credential_store = getattr(service, "credential_store", None)
         if credential_store is None:
             raise SecretError("credential store is not configured")
-        secret = await credential_store.resolve(
-            f"secret://db/nodes/{node['node_id']}/receipt_key"
-        )
+        secret = await credential_store.resolve(f"secret://db/nodes/{node['node_id']}/receipt_key")
         token = authority.store.dispatch_token(secret.reveal(), dispatch)
         authority.store.set_dispatch_token(request.invocation_id, token)
         dispatch["delegated_token"] = token
@@ -1470,6 +1524,21 @@ async def _agent_invoke(request: InvocationRequest) -> dict[str, Any]:
         harness.timeout_seconds = float(params["timeout_seconds"])
     result = await _maybe_await(harness.execute(harness_request))
     receipt = getattr(result, "receipt", {}) or {}
+    if not getattr(result, "success", False):
+        return {
+            "success": False,
+            "status": "failed",
+            "error": getattr(result, "error", None) or "external agent failed",
+            "receipt": receipt,
+        }
+    output = getattr(result, "output", None)
+    if not isinstance(output, str) or not output.strip():
+        return {
+            "success": False,
+            "status": "unverified",
+            "error": "external agent returned no final output",
+            "receipt": receipt,
+        }
     if not (isinstance(receipt, dict) and receipt.get("verified") is True):
         return {
             "success": False,
@@ -1480,7 +1549,7 @@ async def _agent_invoke(request: InvocationRequest) -> dict[str, Any]:
         "success": True,
         "status": "success",
         "agent": agent_id,
-        "output": getattr(result, "output", None),
+        "output": output,
         "error": getattr(result, "error", None),
         "receipt": receipt,
         "delegated_capabilities": sorted(delegated),
@@ -1504,9 +1573,7 @@ async def _agent_connect(request: InvocationRequest) -> dict[str, Any]:
     return {"success": True, "agent": entry, "connected": True, "task_executed": False}
 
 
-async def _provider_create(
-    request: InvocationRequest, credentials: Any = None
-) -> dict[str, Any]:
+async def _provider_create(request: InvocationRequest, credentials: Any = None) -> dict[str, Any]:
     from synapse.api.routes.providers import ProviderCreate, provider_service
     from synapse.config.settings import local_only_enabled
 
@@ -1515,9 +1582,7 @@ async def _provider_create(
     error = _validate_provider_endpoint(base_url, local_only_enabled())
     if error:
         return {"success": False, "error": error}
-    secret, error = await _provider_secret(
-        request, credentials, purpose="provider_create"
-    )
+    secret, error = await _provider_secret(request, credentials, purpose="provider_create")
     if error:
         return {"success": False, "error": error}
     try:
@@ -1540,9 +1605,7 @@ async def _provider_create(
         return {"success": False, "error": str(exc)[:500]}
 
 
-async def _provider_update(
-    request: InvocationRequest, credentials: Any = None
-) -> dict[str, Any]:
+async def _provider_update(request: InvocationRequest, credentials: Any = None) -> dict[str, Any]:
     from synapse.api.routes.providers import ProviderUpdate, provider_service
     from synapse.config.settings import local_only_enabled
 
@@ -1600,9 +1663,7 @@ async def _provider_delete(
             "error": f"Provider {provider_id} has {active} in-flight request(s)",
         }
     deleted = await _maybe_await(
-        provider_service.delete_provider(
-            provider_id, tenant_id=request.principal.tenant_id
-        )
+        provider_service.delete_provider(provider_id, tenant_id=request.principal.tenant_id)
     )
     if not deleted:
         return {"success": False, "status": "not_found", "error": "Provider not found"}
@@ -1652,10 +1713,7 @@ async def _routing_update_policy(request: InvocationRequest) -> dict[str, Any]:
         fallback = str(values.get("fallback_order", "")).lower()
         for provider in LOCAL_PROVIDERS:
             fallback = fallback.replace(provider, "")
-        if any(
-            name in fallback
-            for name in ("anthropic", "openai", "gemini", "deepseek", "codex")
-        ):
+        if any(name in fallback for name in ("anthropic", "openai", "gemini", "deepseek", "codex")):
             return {
                 "success": False,
                 "error": "local-only policy forbids a cloud provider in fallback_order",
@@ -1705,9 +1763,7 @@ async def _replica_import(request: InvocationRequest) -> dict[str, Any]:
     return {"success": True, "result": result}
 
 
-async def _training_start(
-    request: InvocationRequest, service: Any | None = None
-) -> dict[str, Any]:
+async def _training_start(request: InvocationRequest, service: Any | None = None) -> dict[str, Any]:
     import os
 
     from synapse.api.routes.training import TrainingRequest, _workspace
@@ -1723,8 +1779,13 @@ async def _training_start(
 
     runner = getattr(service, "training_sandbox", None) or get_training_sandbox()
     if runner is None or not runner.available():
-        audit({"event": "training_sandbox_unavailable", "tenant_id": request.principal.tenant_id,
-               "protocol_version": PROTOCOL_VERSION})
+        audit(
+            {
+                "event": "training_sandbox_unavailable",
+                "tenant_id": request.principal.tenant_id,
+                "protocol_version": PROTOCOL_VERSION,
+            }
+        )
         return {
             "success": False,
             "status": "denied",
@@ -1780,9 +1841,12 @@ async def _training_start(
         artifact_identity=data.snapshot_id,
         runtime_image=os.getenv("SYNAPSE_TRAINING_SANDBOX_IMAGE", ""),
         entrypoint="synapse.training.sandbox_entry",
-        deadline_seconds=int(data.timeout_seconds) if getattr(data, "timeout_seconds", None) else 600,
+        deadline_seconds=(
+            int(data.timeout_seconds) if getattr(data, "timeout_seconds", None) else 600
+        ),
         workspace_root=workspace_root,
     )
+
     def evidence_for(outcome, run_id=None):
         return {
             "status": outcome.status,
@@ -1799,16 +1863,17 @@ async def _training_start(
     if params.get("mode_job") is True:
         lock.release()
         jobs = TrainingJobs(workspace_root)
-        audit({
-            "event": "training_job_admission_check",
-            "workspace": str(workspace_root),
-            "active": sorted(_ACTIVE_JOB_WORKSPACES),
-            "jobs": [(item.get("run_id"), item.get("status")) for item in jobs.list(limit=50)],
-            "protocol_version": PROTOCOL_VERSION,
-        })
+        audit(
+            {
+                "event": "training_job_admission_check",
+                "workspace": str(workspace_root),
+                "active": sorted(_ACTIVE_JOB_WORKSPACES),
+                "jobs": [(item.get("run_id"), item.get("status")) for item in jobs.list(limit=50)],
+                "protocol_version": PROTOCOL_VERSION,
+            }
+        )
         if str(workspace_root) in _ACTIVE_JOB_WORKSPACES or any(
-            item.get("status") in {"queued", "running"}
-            for item in jobs.list(limit=50)
+            item.get("status") in {"queued", "running"} for item in jobs.list(limit=50)
         ):
             return {
                 "success": False,
@@ -1824,15 +1889,22 @@ async def _training_start(
 
             job_lock = TrainingLock(workspace_root / ".synapse" / "training.lock")
             if not job_lock.acquire():
-                return {"training": {
-                    "status": "blocked",
-                    "run_id": run_id,
-                    "blockers": ["training_running_in_another_process"],
-                }}
+                return {
+                    "training": {
+                        "status": "blocked",
+                        "run_id": run_id,
+                        "blockers": ["training_running_in_another_process"],
+                    }
+                }
             try:
-                audit({"event": "training_sandbox_job_started", "run_id": run_id,
-                       "has_cancel_event": cancel_event is not None,
-                       "protocol_version": PROTOCOL_VERSION})
+                audit(
+                    {
+                        "event": "training_sandbox_job_started",
+                        "run_id": run_id,
+                        "has_cancel_event": cancel_event is not None,
+                        "protocol_version": PROTOCOL_VERSION,
+                    }
+                )
                 progress({"phase": "preparing"})
                 job_contract = replace(contract, job_id=run_id, cancel_event=cancel_event)
                 job_outcome = asyncio.run(runner.run(job_contract))
@@ -1847,15 +1919,17 @@ async def _training_start(
 
     try:
         outcome = await runner.run(contract)
-        audit({
-            "event": "training_sandbox_finished",
-            "tenant_id": request.principal.tenant_id,
-            "execution_id": contract.execution_id,
-            "backend": outcome.evidence.get("backend"),
-            "status": outcome.status,
-            "artifacts_verified": outcome.artifacts_verified,
-            "protocol_version": PROTOCOL_VERSION,
-        })
+        audit(
+            {
+                "event": "training_sandbox_finished",
+                "tenant_id": request.principal.tenant_id,
+                "execution_id": contract.execution_id,
+                "backend": outcome.evidence.get("backend"),
+                "status": outcome.status,
+                "artifacts_verified": outcome.artifacts_verified,
+                "protocol_version": PROTOCOL_VERSION,
+            }
+        )
         if not outcome.success or not outcome.artifacts_verified:
             return {
                 "success": False,
@@ -1876,7 +1950,11 @@ async def _training_cancel(request: InvocationRequest) -> dict[str, Any]:
     except Exception as exc:
         return {"success": False, "status": "not_found", "error": str(exc)[:300]}
     if not result.get("cancelled"):
-        return {"success": False, "error": result.get("reason") or "job could not be cancelled", **result}
+        return {
+            "success": False,
+            "error": result.get("reason") or "job could not be cancelled",
+            **result,
+        }
     return {"success": True, **result}
 
 
@@ -1971,9 +2049,7 @@ async def _model_download(request: InvocationRequest) -> dict[str, Any]:
         return {"success": False, "error": "invalid model download settings"}
 
     existing = (
-        Path(manifest.local_path)
-        if manifest.local_path
-        else registry.find_local_artifact(model_id)
+        Path(manifest.local_path) if manifest.local_path else registry.find_local_artifact(model_id)
     )
     if existing is not None and existing.exists():
         safe = resolve_inside(registry.root, existing)
@@ -2179,7 +2255,9 @@ def _patch_apply(request: InvocationRequest, service: Any | None = None) -> dict
     if task_id:
         # Coding-originated patches must never overwrite user-owned Git state.
         from synapse.api.git_safety import (
-            GitSafetyError, assess_patch_targets, inspect_workspace,
+            GitSafetyError,
+            assess_patch_targets,
+            inspect_workspace,
         )
 
         try:
@@ -2194,13 +2272,17 @@ def _patch_apply(request: InvocationRequest, service: Any | None = None) -> dict
             return {"success": False, "status": "denied", "error": str(exc)}
         if decision["status"] != "allowed":
             return {
-                "success": False, "status": decision["status"],
-                "error": decision["reason"], "git_safety": decision,
+                "success": False,
+                "status": decision["status"],
+                "error": decision["reason"],
+                "git_safety": decision,
             }
         transfer_id = str(request.params.get("transfer_id") or "")
         if transfer_id:
             from synapse.api.coding_workspace import (
-                DisposableWorkspace, WorkspaceTransferError, verify_transfer,
+                DisposableWorkspace,
+                WorkspaceTransferError,
+                verify_transfer,
             )
 
             transfer_store = getattr(getattr(service, "approvals", None), "store", None)
@@ -2221,28 +2303,27 @@ def _patch_apply(request: InvocationRequest, service: Any | None = None) -> dict
                 return {"success": False, "status": "denied", "error": str(exc)}
             if verification["status"] != "allowed":
                 return {
-                    "success": False, "status": "conflict",
+                    "success": False,
+                    "status": "conflict",
                     "error": "live files changed since transfer validation",
                     "transfer_verification": verification,
                 }
             # The applied content must be exactly the transfer plan, not a new patch.
-            expected = {
-                item["path"]: item["updated_content"] for item in transfer["patches"]
-            }
+            expected = {item["path"]: item["updated_content"] for item in transfer["patches"]}
             actual = {
                 str(item.get("file_path")): str(item.get("updated_content"))
                 for item in patches_data
             }
             if actual != expected:
                 return {
-                    "success": False, "status": "denied",
+                    "success": False,
+                    "status": "denied",
                     "error": "patch differs from the approved transfer plan",
                 }
 
     engine = get_codex_engine()
     patch_objs = [
-        engine.create_patch(item["file_path"], item["updated_content"])
-        for item in patches_data
+        engine.create_patch(item["file_path"], item["updated_content"]) for item in patches_data
     ]
     return engine.apply_patches_atomically(patch_objs)
 
@@ -2281,7 +2362,9 @@ async def _code_plan_fix(request: InvocationRequest, service: Any = None) -> dic
         return {"success": False, "status": "denied", "error": str(exc)}
     if not candidates:
         return {
-            "success": True, "status": "no_grounded_issue", "issues": [],
+            "success": True,
+            "status": "no_grounded_issue",
+            "issues": [],
             "note": "No verifiable source-grounded issue was detected; no fix was proposed.",
         }
     issues = [
@@ -2297,23 +2380,55 @@ async def _code_plan_fix(request: InvocationRequest, service: Any = None) -> dic
     task_id = _coding_task_id(owner, analysis["analysis_id"])
     goal_id = f"goal_{hashlib.sha256(f'{owner}|{task_id}|fix'.encode()).hexdigest()[:24]}"
     milestones = [
-        {"id": "plan", "action": "code/status", "task_id": task_id, "stage": "planned",
-         "title": "Зафиксировать проблему", "depends_on": []},
-        {"id": "proposed", "action": "code/status", "task_id": task_id, "stage": "proposed",
-         "title": "Проверить patch proposal", "depends_on": ["plan"]},
-        {"id": "applied", "action": "code/status", "task_id": task_id, "stage": "applied",
-         "title": "Подтвердить применение patch", "depends_on": ["proposed"]},
-        {"id": "tested", "action": "code/status", "task_id": task_id, "stage": "tested",
-         "title": "Подтвердить выполнение тестов", "depends_on": ["applied"]},
-        {"id": "verified", "action": "code/status", "task_id": task_id, "stage": "verified",
-         "title": "Подтвердить исправление", "depends_on": ["applied"]},
+        {
+            "id": "plan",
+            "action": "code/status",
+            "task_id": task_id,
+            "stage": "planned",
+            "title": "Зафиксировать проблему",
+            "depends_on": [],
+        },
+        {
+            "id": "proposed",
+            "action": "code/status",
+            "task_id": task_id,
+            "stage": "proposed",
+            "title": "Проверить patch proposal",
+            "depends_on": ["plan"],
+        },
+        {
+            "id": "applied",
+            "action": "code/status",
+            "task_id": task_id,
+            "stage": "applied",
+            "title": "Подтвердить применение patch",
+            "depends_on": ["proposed"],
+        },
+        {
+            "id": "tested",
+            "action": "code/status",
+            "task_id": task_id,
+            "stage": "tested",
+            "title": "Подтвердить выполнение тестов",
+            "depends_on": ["applied"],
+        },
+        {
+            "id": "verified",
+            "action": "code/status",
+            "task_id": task_id,
+            "stage": "verified",
+            "title": "Подтвердить исправление",
+            "depends_on": ["applied"],
+        },
     ]
     goal_result = await service.invoke(
         NestedRequest(
             principal=request.principal,
-            action_type="personal", action_name="goal_create",
+            action_type="personal",
+            action_name="goal_create",
             params={
-                "goal_id": goal_id, "owner_id": owner,
+                "goal_id": goal_id,
+                "owner_id": owner,
                 "description": f"Исправить проблему в проекте {analysis['target_dir']}",
                 "desired_outcome": "Проблема исправлена и подтверждена разрешёнными проверками",
                 "acceptance_criteria": [
@@ -2321,34 +2436,52 @@ async def _code_plan_fix(request: InvocationRequest, service: Any = None) -> dic
                     "Тесты выполнены через разрешённый runner или динамическая проверка помечена недоступной",
                     "Исправление подтверждено через code/verify_fix",
                 ],
-                "milestones": milestones, "dependency_graph": {},
-                "priority": "medium", "budget_usd": 0,
+                "milestones": milestones,
+                "dependency_graph": {},
+                "priority": "medium",
+                "budget_usd": 0,
             },
             idempotency_key=f"code:{task_id}:goal",
-            task_id=request.task_id, trace_id=request.trace_id,
+            task_id=request.task_id,
+            trace_id=request.trace_id,
         )
     )
     if not goal_result.success:
-        return {"success": False, "status": goal_result.status.value,
-                "error": goal_result.error, "task_id": task_id}
-    store.create_coding_task({
-        "task_id": task_id, "owner_id": owner,
-        "tenant_id": request.principal.tenant_id,
-        "project_id": str(analysis.get("project_id") or ""),
-        "analysis_id": analysis["analysis_id"],
-        "issue_id": issues[0].issue_id, "stage": "planned",
-        "artifact": {"issues": [item.to_dict() for item in issues], "goal_id": goal_id},
-    })
+        return {
+            "success": False,
+            "status": goal_result.status.value,
+            "error": goal_result.error,
+            "task_id": task_id,
+        }
+    store.create_coding_task(
+        {
+            "task_id": task_id,
+            "owner_id": owner,
+            "tenant_id": request.principal.tenant_id,
+            "project_id": str(analysis.get("project_id") or ""),
+            "analysis_id": analysis["analysis_id"],
+            "issue_id": issues[0].issue_id,
+            "stage": "planned",
+            "artifact": {"issues": [item.to_dict() for item in issues], "goal_id": goal_id},
+        }
+    )
     return {
-        "success": True, "status": "planned", "task_id": task_id,
-        "goal_id": goal_id, "issues": [item.to_dict() for item in issues],
+        "success": True,
+        "status": "planned",
+        "task_id": task_id,
+        "goal_id": goal_id,
+        "issues": [item.to_dict() for item in issues],
         "protocol_version": PROTOCOL_VERSION,
     }
 
 
 async def _code_resume(request: InvocationRequest, service: Any = None) -> dict[str, Any]:
     """Continue one approved coding action with its original immutable params."""
-    from synapse.core.invocation import ApprovalReference, InvocationRequest as NestedRequest, action_fingerprint
+    from synapse.core.invocation import (
+        ApprovalReference,
+        InvocationRequest as NestedRequest,
+        action_fingerprint,
+    )
 
     store = _personal_store(service)
     task = store.get_coding_task(str(request.params.get("task_id", ""))) if store else None
@@ -2356,7 +2489,11 @@ async def _code_resume(request: InvocationRequest, service: Any = None) -> dict[
         return {"success": False, "status": "denied", "error": "coding task not found for owner"}
     action = str(request.params.get("requested_action", "run_tests"))
     if action != "run_tests":
-        return {"success": False, "status": "denied", "error": f"unsupported resume action: {action}"}
+        return {
+            "success": False,
+            "status": "denied",
+            "error": f"unsupported resume action: {action}",
+        }
     approval_id = str(request.params.get("approval_id") or "")
     if not approval_id:
         return {"success": False, "status": "denied", "error": "approval_id is required"}
@@ -2370,11 +2507,13 @@ async def _code_resume(request: InvocationRequest, service: Any = None) -> dict[
     result = await service.invoke(
         NestedRequest(
             principal=request.principal,
-            action_type="code", action_name="run_tests",
+            action_type="code",
+            action_name="run_tests",
             params=params,
             approval=ApprovalReference(approval_id=approval_id, fingerprint=fingerprint),
             idempotency_key=f"code-resume:{task['task_id']}:{fingerprint}",
-            task_id=task["task_id"], trace_id=request.trace_id,
+            task_id=task["task_id"],
+            trace_id=request.trace_id,
         )
     )
     # The resume itself succeeded; the continued action's real outcome is
@@ -2391,14 +2530,14 @@ async def _code_resume(request: InvocationRequest, service: Any = None) -> dict[
     }
 
 
-async def _code_prepare_transfer(
-    request: InvocationRequest, service: Any = None
-) -> dict[str, Any]:
+async def _code_prepare_transfer(request: InvocationRequest, service: Any = None) -> dict[str, Any]:
     """Verify live preimages and freeze an exact transfer plan."""
     import uuid
 
     from synapse.api.coding_workspace import (
-        DisposableWorkspace, WorkspaceTransferError, verify_transfer,
+        DisposableWorkspace,
+        WorkspaceTransferError,
+        verify_transfer,
     )
 
     store = _personal_store(service)
@@ -2409,7 +2548,8 @@ async def _code_prepare_transfer(
     disposable_payload = (task["artifact"] or {}).get("disposable_workspace")
     if not proposal or not disposable_payload:
         return {
-            "success": False, "status": "conflict",
+            "success": False,
+            "status": "conflict",
             "error": "a disposable workspace and proposal are required for transfer",
         }
     workspace_root = Path(getattr(service, "workspace_root", Path.cwd())).expanduser().resolve()
@@ -2427,7 +2567,8 @@ async def _code_prepare_transfer(
         return {"success": False, "status": "denied", "error": str(exc)}
     if verification["status"] != "allowed":
         return {
-            "success": False, "status": "conflict",
+            "success": False,
+            "status": "conflict",
             "error": "live files changed since the disposable snapshot",
             "transfer_verification": verification,
         }
@@ -2438,9 +2579,13 @@ async def _code_prepare_transfer(
     artifact["transfers"] = transfers
     store.update_coding_task(task["task_id"], {"artifact": artifact}, "transfer_prepared")
     return {
-        "success": True, "status": "verified", "task_id": task["task_id"],
-        "transfer_id": transfer_id, "patches": patches,
-        "verification": verification, "protocol_version": PROTOCOL_VERSION,
+        "success": True,
+        "status": "verified",
+        "task_id": task["task_id"],
+        "transfer_id": transfer_id,
+        "patches": patches,
+        "verification": verification,
+        "protocol_version": PROTOCOL_VERSION,
     }
 
 
@@ -2449,7 +2594,8 @@ async def _code_prepare_disposable(
 ) -> dict[str, Any]:
     """Create a disposable copy for a dirty project, preserving user changes."""
     from synapse.api.coding_workspace import (
-        WorkspaceTransferError, create_disposable_workspace,
+        WorkspaceTransferError,
+        create_disposable_workspace,
     )
     from synapse.api.git_safety import GitSafetyError, inspect_workspace
 
@@ -2463,7 +2609,9 @@ async def _code_prepare_disposable(
     try:
         git_state = inspect_workspace(source)
         disposable = create_disposable_workspace(
-            source=source, workspace_root=workspace_root, git_state=git_state,
+            source=source,
+            workspace_root=workspace_root,
+            git_state=git_state,
             include_paths=tuple(request.params.get("include_paths") or ()),
         )
     except (WorkspaceTransferError, GitSafetyError, OSError, ValueError) as exc:
@@ -2476,7 +2624,9 @@ async def _code_prepare_disposable(
         "disposable_workspace_created",
     )
     return {
-        "success": True, "status": "prepared", "task_id": task["task_id"],
+        "success": True,
+        "status": "prepared",
+        "task_id": task["task_id"],
         "workspace_id": disposable.workspace_id,
         "path": disposable.path,
         "included_user_paths": list(disposable.included_user_paths),
@@ -2494,8 +2644,10 @@ async def _code_propose_patch(request: InvocationRequest, service: Any = None) -
         return {"success": False, "status": "denied", "error": "coding task not found for owner"}
     if task["stage"] in {"proposed", "applied", "tested", "verified"}:
         return {
-            "success": True, "status": "duplicate",
-            "proposal": task["artifact"].get("proposal"), "task_id": task["task_id"],
+            "success": True,
+            "status": "duplicate",
+            "proposal": task["artifact"].get("proposal"),
+            "task_id": task["task_id"],
         }
     analysis = store.get_project_analysis(task["analysis_id"])
     workspace_root = Path(getattr(service, "workspace_root", Path.cwd())).expanduser().resolve()
@@ -2507,8 +2659,12 @@ async def _code_propose_patch(request: InvocationRequest, service: Any = None) -
 
         target = Path(DisposableWorkspace.from_dict(disposable_payload).path)
     issue_payload = next(
-        (item for item in task["artifact"].get("issues", [])
-         if item["issue_id"] == task["issue_id"]), None
+        (
+            item
+            for item in task["artifact"].get("issues", [])
+            if item["issue_id"] == task["issue_id"]
+        ),
+        None,
     )
     if issue_payload is None:
         return {"success": False, "status": "denied", "error": "issue not found in task"}
@@ -2518,20 +2674,27 @@ async def _code_propose_patch(request: InvocationRequest, service: Any = None) -
     try:
         proposal = build_proposal(
             proposal_id=f"prop_{task['task_id']}",
-            project_id=task["project_id"], analysis_id=task["analysis_id"],
-            snapshot_digest=analysis["snapshot_digest"], issue=issue,
-            target=target, workspace_root=workspace_root,
+            project_id=task["project_id"],
+            analysis_id=task["analysis_id"],
+            snapshot_digest=analysis["snapshot_digest"],
+            issue=issue,
+            target=target,
+            workspace_root=workspace_root,
             workspace_target=workspace_target,
         )
     except CodingContractError as exc:
         return {"success": False, "status": "denied", "error": str(exc)}
     artifact = dict(task["artifact"])
     artifact["proposal"] = proposal.to_dict()
-    store.update_coding_task(task["task_id"], {"stage": "proposed", "artifact": artifact},
-                             "patch_proposed")
+    store.update_coding_task(
+        task["task_id"], {"stage": "proposed", "artifact": artifact}, "patch_proposed"
+    )
     return {
-        "success": True, "status": "proposed", "task_id": task["task_id"],
-        "proposal": proposal.to_dict(), "protocol_version": PROTOCOL_VERSION,
+        "success": True,
+        "status": "proposed",
+        "task_id": task["task_id"],
+        "proposal": proposal.to_dict(),
+        "protocol_version": PROTOCOL_VERSION,
     }
 
 
@@ -2556,7 +2719,8 @@ async def _code_propose_model_patch(
     router = getattr(service, "omnirouter", None)
     if router is None:
         return {
-            "success": False, "status": "model_unavailable",
+            "success": False,
+            "status": "model_unavailable",
             "reason": "no_model_router_configured",
             "note": "Deterministic analysis only; no patch was generated.",
         }
@@ -2564,8 +2728,12 @@ async def _code_propose_model_patch(
     workspace_root = Path(getattr(service, "workspace_root", Path.cwd())).expanduser().resolve()
     target = Path(analysis["target_dir"])
     issue_payload = next(
-        (item for item in task["artifact"].get("issues", [])
-         if item["issue_id"] == task["issue_id"]), None
+        (
+            item
+            for item in task["artifact"].get("issues", [])
+            if item["issue_id"] == task["issue_id"]
+        ),
+        None,
     )
     if issue_payload is None:
         return {"success": False, "status": "denied", "error": "issue not found in task"}
@@ -2581,7 +2749,8 @@ async def _code_propose_model_patch(
         response = await llm.generate(prompt)
     except Exception as exc:
         return {
-            "success": False, "status": "model_unavailable",
+            "success": False,
+            "status": "model_unavailable",
             "reason": f"{type(exc).__name__}: {exc}"[:300],
             "note": "No patch was applied.",
         }
@@ -2590,24 +2759,34 @@ async def _code_propose_model_patch(
         proposal = proposal_from_validated(
             data,
             proposal_id=f"prop_model_{task['task_id']}",
-            project_id=task["project_id"], analysis_id=task["analysis_id"],
-            snapshot_digest=analysis["snapshot_digest"], issue_id=issue.issue_id,
-            target=target, workspace_root=workspace_root,
-            model=str(response.get("model") or ""), prompt_revision=prompt_revision,
+            project_id=task["project_id"],
+            analysis_id=task["analysis_id"],
+            snapshot_digest=analysis["snapshot_digest"],
+            issue_id=issue.issue_id,
+            target=target,
+            workspace_root=workspace_root,
+            model=str(response.get("model") or ""),
+            prompt_revision=prompt_revision,
         )
     except CodingContractError as exc:
         return {
-            "success": False, "status": "invalid_proposal",
-            "error": str(exc)[:300], "note": "No patch was applied.",
+            "success": False,
+            "status": "invalid_proposal",
+            "error": str(exc)[:300],
+            "note": "No patch was applied.",
         }
     artifact = dict(task["artifact"])
     artifact["proposal"] = proposal.to_dict()
-    store.update_coding_task(task["task_id"], {"stage": "proposed", "artifact": artifact},
-                             "model_patch_proposed")
+    store.update_coding_task(
+        task["task_id"], {"stage": "proposed", "artifact": artifact}, "model_patch_proposed"
+    )
     return {
-        "success": True, "status": "proposed", "task_id": task["task_id"],
+        "success": True,
+        "status": "proposed",
+        "task_id": task["task_id"],
         "proposal": proposal.to_dict(),
-        "model": response.get("model"), "provider": response.get("provider"),
+        "model": response.get("model"),
+        "provider": response.get("provider"),
         "prompt_revision": prompt_revision,
         "protocol_version": PROTOCOL_VERSION,
     }
@@ -2622,7 +2801,9 @@ async def _code_run_tests(request: InvocationRequest, service: Any = None) -> di
 
     from synapse.api.coding import CodingContractError, run_trusted_tests
     from synapse.api.coding_sandbox import (
-        CodingSandboxContract, CodingSandboxUnavailable, DockerCodingSandbox,
+        CodingSandboxContract,
+        CodingSandboxUnavailable,
+        DockerCodingSandbox,
         prepare_snapshot,
     )
 
@@ -2635,14 +2816,19 @@ async def _code_run_tests(request: InvocationRequest, service: Any = None) -> di
     target = Path(analysis["target_dir"])
     mode = str(request.params.get("mode", "isolated"))
     if mode not in {"isolated", "trusted_local"}:
-        return {"success": False, "status": "denied", "error": f"unsupported execution mode: {mode}"}
+        return {
+            "success": False,
+            "status": "denied",
+            "error": f"unsupported execution mode: {mode}",
+        }
 
     evidence: dict[str, Any]
     if mode == "isolated":
         sandbox = getattr(service, "coding_sandbox", None) or DockerCodingSandbox()
         if not sandbox.available():
             return {
-                "success": False, "status": "blocked",
+                "success": False,
+                "status": "blocked",
                 "reason": "isolated_backend_unavailable",
                 "note": (
                     "No verified isolated backend. Trusted-local execution requires "
@@ -2657,26 +2843,32 @@ async def _code_run_tests(request: InvocationRequest, service: Any = None) -> di
             output = workspace_root / ".synapse" / "coding-output" / execution_id
             output.mkdir(parents=True, exist_ok=True)
             contract = CodingSandboxContract(
-                execution_id=execution_id, workspace_id=str(workspace_root),
+                execution_id=execution_id,
+                workspace_id=str(workspace_root),
                 image=sandbox.image,
                 command=("python", "-m", "pytest", "-q"),
-                input_dir=str(snapshot), output_dir=str(output),
+                input_dir=str(snapshot),
+                output_dir=str(output),
                 deadline_seconds=int(request.params.get("timeout_seconds", 120)),
             )
             result = sandbox.run(contract)
         except (CodingSandboxUnavailable, OSError, ValueError) as exc:
             return {"success": False, "status": "blocked", "reason": str(exc)[:300]}
         evidence = {
-            "status": result.status, "exit_code": result.exit_code,
-            "output": result.output, "execution_mode": "isolated",
-            "production_isolation": True, "artifacts": result.artifacts,
+            "status": result.status,
+            "exit_code": result.exit_code,
+            "output": result.output,
+            "execution_mode": "isolated",
+            "production_isolation": True,
+            "artifacts": result.artifacts,
             "artifacts_verified": result.artifacts_verified,
             "evidence": result.evidence,
         }
     else:
         if not request.params.get("trusted_local", False):
             return {
-                "success": False, "status": "blocked",
+                "success": False,
+                "status": "blocked",
                 "reason": "explicit_trusted_local_consent_required",
                 "note": "No untrusted project code was executed on the host.",
             }
@@ -2694,13 +2886,17 @@ async def _code_run_tests(request: InvocationRequest, service: Any = None) -> di
     artifact["test_evidence"] = evidence
     store.update_coding_task(
         task["task_id"],
-        {"stage": "tested" if evidence["status"] == "passed" else "test_failed",
-         "artifact": artifact},
+        {
+            "stage": "tested" if evidence["status"] == "passed" else "test_failed",
+            "artifact": artifact,
+        },
         "tests_executed",
     )
     return {
-        "success": evidence["status"] == "passed", "status": evidence["status"],
-        "task_id": task["task_id"], "test_evidence": evidence,
+        "success": evidence["status"] == "passed",
+        "status": evidence["status"],
+        "task_id": task["task_id"],
+        "test_evidence": evidence,
         "protocol_version": PROTOCOL_VERSION,
     }
 
@@ -2757,45 +2953,61 @@ async def _code_verify_fix(request: InvocationRequest, service: Any = None) -> d
     goal_result = await service.invoke(
         NestedRequest(
             principal=request.principal,
-            action_type="personal", action_name="goal_update",
+            action_type="personal",
+            action_name="goal_update",
             params={
-                "goal_id": goal_id, "owner_id": owner,
+                "goal_id": goal_id,
+                "owner_id": owner,
                 "status": "completed" if verified and tested else "in_progress",
                 "progress": round(sum(stages.values()) / 3, 3),
-                "evidence": [{
-                    "stage": "verify_fix", "proposal_fingerprint": fingerprint,
-                    "applied": applied, "tested": tested, "static": static,
-                    "verification": "confirmed_by_filesystem" if applied else "unverified",
-                }],
+                "evidence": [
+                    {
+                        "stage": "verify_fix",
+                        "proposal_fingerprint": fingerprint,
+                        "applied": applied,
+                        "tested": tested,
+                        "static": static,
+                        "verification": "confirmed_by_filesystem" if applied else "unverified",
+                    }
+                ],
                 "event": "coding_verification",
             },
             idempotency_key=f"code:{task['task_id']}:verify:{fingerprint}",
-            task_id=request.task_id, trace_id=request.trace_id,
+            task_id=request.task_id,
+            trace_id=request.trace_id,
         )
     )
     memory_result = await service.invoke(
         NestedRequest(
             principal=request.principal,
-            action_type="personal", action_name="memory_create",
+            action_type="personal",
+            action_name="memory_create",
             params={
                 "memory_id": f"pmem_{hashlib.sha256(f'{owner}|{fingerprint}'.encode()).hexdigest()[:24]}",
-                "owner_id": owner, "tenant_id": request.principal.tenant_id,
-                "workspace_id": str(workspace_root), "memory_type": "procedural",
+                "owner_id": owner,
+                "tenant_id": request.principal.tenant_id,
+                "workspace_id": str(workspace_root),
+                "memory_type": "procedural",
                 "content": (
                     f"Проект {task['project_id']}: proposals {proposal.to_dict()['fingerprint'][:12]}. "
                     f"Applied={applied}, tested={tested}, static={static['status']}, verified={verified}."
                 ),
-                "provenance": "tool_observed", "source_identity": "code/verify_fix",
+                "provenance": "tool_observed",
+                "source_identity": "code/verify_fix",
                 "source_context": {
-                    "task_id": task["task_id"], "goal_id": goal_id,
+                    "task_id": task["task_id"],
+                    "goal_id": goal_id,
                     "snapshot_digest": proposal.snapshot_digest,
                     "fingerprint": fingerprint,
                 },
-                "confidence": 0.95, "verification_status": "verified_inventory",
-                "visibility": "private", "retention_policy": "workspace",
+                "confidence": 0.95,
+                "verification_status": "verified_inventory",
+                "visibility": "private",
+                "retention_policy": "workspace",
             },
             idempotency_key=f"code:{task['task_id']}:memory",
-            task_id=request.task_id, trace_id=request.trace_id,
+            task_id=request.task_id,
+            trace_id=request.trace_id,
         )
     )
     store.update_coding_task(
@@ -2806,10 +3018,13 @@ async def _code_verify_fix(request: InvocationRequest, service: Any = None) -> d
     return {
         "success": bool(verified and tested and goal_result.success),
         "status": "verified" if verified and tested else "partial",
-        "task_id": task["task_id"], "goal_id": goal_id,
-        "stages": stages, "static_check": static,
+        "task_id": task["task_id"],
+        "goal_id": goal_id,
+        "stages": stages,
+        "static_check": static,
         "test_status": test_evidence.get("status", "not_executed"),
-        "goal_updated": goal_result.success, "memory_written": memory_result.success,
+        "goal_updated": goal_result.success,
+        "memory_written": memory_result.success,
         "protocol_version": PROTOCOL_VERSION,
     }
 
@@ -2846,7 +3061,8 @@ async def _code_status(request: InvocationRequest, service: Any = None) -> dict[
     return {
         "success": bool(stage_ok.get(expected)),
         "status": "verified" if stage_ok.get(expected) else "not_verified",
-        "task_id": task["task_id"], "stage": expected,
+        "task_id": task["task_id"],
+        "stage": expected,
         "stages": verification,
         "protocol_version": PROTOCOL_VERSION,
     }
@@ -2875,19 +3091,26 @@ async def _personal_context(request: InvocationRequest, service: Any = None) -> 
         active_personal_adapter=request.params.get("active_personal_adapter"),
     )
     assembled = manager.assemble(
-        context, query=str(request.params.get("query", "")),
+        context,
+        query=str(request.params.get("query", "")),
         token_budget=int(request.params.get("token_budget", 1200)),
     )
     return {
-        "success": True, "status": "assembled",
-        "context": context.to_dict(), "assembly": assembled.to_dict(),
+        "success": True,
+        "status": "assembled",
+        "context": context.to_dict(),
+        "assembly": assembled.to_dict(),
         "protocol_version": PROTOCOL_VERSION,
     }
 
 
-async def _personal_dataset_create(request: InvocationRequest, service: Any = None) -> dict[str, Any]:
+async def _personal_dataset_create(
+    request: InvocationRequest, service: Any = None
+) -> dict[str, Any]:
     from synapse.api.personal_datasets import (
-        DatasetContractError, PersonalExample, build_personal_manifest,
+        DatasetContractError,
+        PersonalExample,
+        build_personal_manifest,
     )
 
     store = _personal_store(service)
@@ -2897,19 +3120,28 @@ async def _personal_dataset_create(request: InvocationRequest, service: Any = No
     try:
         examples = [PersonalExample(**item) for item in request.params.get("examples", [])]
         manifest = build_personal_manifest(
-            owner_id=owner, tenant_id=request.principal.tenant_id,
-            name=str(request.params.get("name", "personal-dataset")), examples=examples,
+            owner_id=owner,
+            tenant_id=request.principal.tenant_id,
+            name=str(request.params.get("name", "personal-dataset")),
+            examples=examples,
         )
-        record = store.create_personal_dataset({
-            "dataset_id": str(request.params.get("dataset_id") or new_id("ds")),
-            "owner_id": owner, "tenant_id": request.principal.tenant_id,
-            "version": "1", "manifest": manifest,
-        })
+        record = store.create_personal_dataset(
+            {
+                "dataset_id": str(request.params.get("dataset_id") or new_id("ds")),
+                "owner_id": owner,
+                "tenant_id": request.principal.tenant_id,
+                "version": "1",
+                "manifest": manifest,
+            }
+        )
     except (DatasetContractError, TypeError, ValueError) as exc:
         return {"success": False, "status": "denied", "error": str(exc)[:300]}
     return {
-        "success": True, "status": "created", "dataset_id": record["dataset_id"],
-        "manifest": manifest, "protocol_version": PROTOCOL_VERSION,
+        "success": True,
+        "status": "created",
+        "dataset_id": record["dataset_id"],
+        "manifest": manifest,
+        "protocol_version": PROTOCOL_VERSION,
     }
 
 
@@ -2924,7 +3156,9 @@ async def _personal_dataset_list(request: InvocationRequest, service: Any = None
     }
 
 
-async def _personal_dataset_delete(request: InvocationRequest, service: Any = None) -> dict[str, Any]:
+async def _personal_dataset_delete(
+    request: InvocationRequest, service: Any = None
+) -> dict[str, Any]:
     store = _personal_store(service)
     if store is None:
         return {"success": False, "status": "unavailable", "error": "store unavailable"}
@@ -2932,7 +3166,8 @@ async def _personal_dataset_delete(request: InvocationRequest, service: Any = No
     dataset_id = str(request.params.get("dataset_id", ""))
     ok = store.delete_personal_dataset(dataset_id, owner)
     return {
-        "success": ok, "status": "deleted" if ok else "not_found",
+        "success": ok,
+        "status": "deleted" if ok else "not_found",
         "dataset_id": dataset_id,
         "note": "Deleted datasets are excluded from future training; trained adapters must be retired separately.",
         "protocol_version": PROTOCOL_VERSION,
@@ -2945,7 +3180,11 @@ async def _personal_train(request: InvocationRequest, service: Any = None) -> di
 
     from synapse.api.personal_datasets import manifest_to_samples
     from synapse.models.regression_guardian import (
-        EvaluationReport, EvaluationResult, RegressionGuardian, RegressionPolicy, decide,
+        EvaluationReport,
+        EvaluationResult,
+        RegressionGuardian,
+        RegressionPolicy,
+        decide,
     )
     from synapse.training.base_training import run_local_lora_training
 
@@ -2963,16 +3202,18 @@ async def _personal_train(request: InvocationRequest, service: Any = None) -> di
     workspace_root = Path(getattr(service, "workspace_root", Path.cwd())).expanduser().resolve()
     manifest = dataset["manifest"]
     samples = manifest_to_samples(manifest)
-    adapter_name = "personal_" + _hash.sha256(
-        f"{owner}|{manifest['digest']}".encode("utf-8")
-    ).hexdigest()[:20]
+    adapter_name = (
+        "personal_" + _hash.sha256(f"{owner}|{manifest['digest']}".encode("utf-8")).hexdigest()[:20]
+    )
     result = run_local_lora_training(
-        base_model=base_model, workspace_root=workspace_root,
+        base_model=base_model,
+        workspace_root=workspace_root,
         samples=samples,
         steps=int(request.params.get("steps", 1)),
         max_length=int(request.params.get("max_length", 96)),
         learning_rate=float(request.params.get("learning_rate", 2e-4)),
-        require_gpu=False, adapter_name=adapter_name,
+        require_gpu=False,
+        adapter_name=adapter_name,
     )
     if not result["success"]:
         return {"success": False, "status": result["status"], "result": result}
@@ -2990,9 +3231,7 @@ async def _personal_train(request: InvocationRequest, service: Any = None) -> di
 
     def measure(adapter):
         os.environ["SYNAPSE_DISABLE_ADAPTERS"] = "1"
-        provider = LocalTransformersProvider(
-            base_model, device="cpu", adapter_path=adapter
-        )
+        provider = LocalTransformersProvider(base_model, device="cpu", adapter_path=adapter)
         scores: dict[str, list[float]] = {}
         try:
             for index, item in enumerate(holdout):
@@ -3011,6 +3250,7 @@ async def _personal_train(request: InvocationRequest, service: Any = None) -> di
         finally:
             del provider
             import gc
+
             gc.collect()
             clear_local_provider_cache()
             os.environ.pop("SYNAPSE_DISABLE_ADAPTERS", None)
@@ -3034,15 +3274,16 @@ async def _personal_train(request: InvocationRequest, service: Any = None) -> di
         for category in sorted(baseline_scores)
     ]
     report = EvaluationReport(
-        report_id=f"personal-{adapter_name}", model_id=owner,
-        baseline_version="base", candidate_version=adapter_name,
-        evaluator="personal_cpu_inference", results=results,
+        report_id=f"personal-{adapter_name}",
+        model_id=owner,
+        baseline_version="base",
+        candidate_version=adapter_name,
+        evaluator="personal_cpu_inference",
+        results=results,
         training_dataset_ids=[manifest["digest"]],
         holdout_dataset_ids=[manifest["digest"] + ":holdout"],
     )
-    policy = RegressionPolicy(
-        required_categories=frozenset(item.category for item in results)
-    )
+    policy = RegressionPolicy(required_categories=frozenset(item.category for item in results))
     decision = decide(report, policy, authorized=True)
     guardian = RegressionGuardian(workspace_root)
     guardian.add_report(report)
@@ -3060,20 +3301,26 @@ async def _personal_train(request: InvocationRequest, service: Any = None) -> di
         "decision": decision.model_dump(),
     }
     status = (
-        "personal_release_eligible" if decision.status == "promote"
-        else "keep_candidate" if decision.status == "keep_candidate"
-        else "reject"
+        "personal_release_eligible"
+        if decision.status == "promote"
+        else "keep_candidate" if decision.status == "keep_candidate" else "reject"
     )
-    record = store.create_personal_adapter({
-        "adapter_id": adapter_name, "owner_id": owner,
-        "tenant_id": request.principal.tenant_id,
-        "base_hash": result["training"]["base_model_hash"],
-        "dataset_hash": manifest["digest"], "status": status,
-        "artifact": artifact,
-    })
+    record = store.create_personal_adapter(
+        {
+            "adapter_id": adapter_name,
+            "owner_id": owner,
+            "tenant_id": request.principal.tenant_id,
+            "base_hash": result["training"]["base_model_hash"],
+            "dataset_hash": manifest["digest"],
+            "status": status,
+            "artifact": artifact,
+        }
+    )
     return {
-        "success": True, "status": "training_completed",
-        "adapter_id": record["adapter_id"], "personal_status": status,
+        "success": True,
+        "status": "training_completed",
+        "adapter_id": record["adapter_id"],
+        "personal_status": status,
         "guardian": decision.status,
         "weight_update": {
             "trainable_parameters": result["training"]["trainable_parameter_count"],
@@ -3118,6 +3365,7 @@ async def _personal_activate(request: InvocationRequest, service: Any = None) ->
         output = provider._generate_sync("Повтори ровно одно слово: Synapse", max_new_tokens=8)
         del provider
         import gc
+
         gc.collect()
         clear_local_provider_cache()
     except Exception as exc:
@@ -3127,7 +3375,8 @@ async def _personal_activate(request: InvocationRequest, service: Any = None) ->
     previous = store.active_personal_adapter(owner)
     activated = store.activate_personal_adapter(adapter_id, owner)
     return {
-        "success": bool(activated), "status": "personal_active" if activated else "denied",
+        "success": bool(activated),
+        "status": "personal_active" if activated else "denied",
         "adapter_id": adapter_id,
         "previous_adapter_id": previous["adapter_id"] if previous else None,
         "health_output": str(output["content"])[:80],
@@ -3143,8 +3392,12 @@ async def _personal_rollback(request: InvocationRequest, service: Any = None) ->
     if active is None:
         return {"success": False, "status": "denied", "error": "no active personal adapter"}
     target = next(
-        (item for item in adapters if item["adapter_id"] != active["adapter_id"]
-         and item["status"] in {"personal_active", "personal_release_eligible"}),
+        (
+            item
+            for item in adapters
+            if item["adapter_id"] != active["adapter_id"]
+            and item["status"] in {"personal_active", "personal_release_eligible"}
+        ),
         None,
     )
     if target is None:
@@ -3152,13 +3405,15 @@ async def _personal_rollback(request: InvocationRequest, service: Any = None) ->
         with store._connect() as db:
             db.execute("UPDATE personal_adapters SET active=0 WHERE owner_id=?", (owner,))
         return {
-            "success": True, "status": "rolled_back_to_base",
+            "success": True,
+            "status": "rolled_back_to_base",
             "previous_adapter_id": active["adapter_id"],
             "protocol_version": PROTOCOL_VERSION,
         }
     activated = store.activate_personal_adapter(target["adapter_id"], owner)
     return {
-        "success": bool(activated), "status": "rolled_back" if activated else "denied",
+        "success": bool(activated),
+        "status": "rolled_back" if activated else "denied",
         "restored_adapter_id": target["adapter_id"],
         "previous_adapter_id": active["adapter_id"],
         "protocol_version": PROTOCOL_VERSION,
@@ -3169,15 +3424,16 @@ async def _personal_rollback(request: InvocationRequest, service: Any = None) ->
 # Autonomous verified learning handlers
 # ----------------------------------------------------------------------
 def _evaluate_learning_candidate(
-    *, base_model: str, adapter_path: Path | None,
-    exam: list[Any], general: list[tuple[str, str, str]],
+    *,
+    base_model: str,
+    adapter_path: Path | None,
+    exam: list[Any],
+    general: list[tuple[str, str, str]],
 ) -> dict[str, list[float]]:
     from synapse.llm.local_model import LocalTransformersProvider, clear_local_provider_cache
 
     os.environ["SYNAPSE_DISABLE_ADAPTERS"] = "1"
-    provider = LocalTransformersProvider(
-        base_model, device="cpu", adapter_path=adapter_path
-    )
+    provider = LocalTransformersProvider(base_model, device="cpu", adapter_path=adapter_path)
     scores: dict[str, list[float]] = {}
     try:
         for task in exam:
@@ -3187,12 +3443,11 @@ def _evaluate_learning_candidate(
             )
         for category, prompt, expected in general:
             text = provider._generate_sync(prompt, max_new_tokens=24)["content"]
-            scores.setdefault(category, []).append(
-                1.0 if expected in str(text).casefold() else 0.0
-            )
+            scores.setdefault(category, []).append(1.0 if expected in str(text).casefold() else 0.0)
     finally:
         del provider
         import gc
+
         gc.collect()
         clear_local_provider_cache()
         os.environ.pop("SYNAPSE_DISABLE_ADAPTERS", None)
@@ -3208,19 +3463,27 @@ async def _math_verify_fraction(request: InvocationRequest, service: Any = None)
     pattern = r"(-?\d+)/(\d+)\s*([+-])\s*(-?\d+)/(\d+)\s*=\s*(-?\d+)/(\d+)"
     match = re.search(pattern, expression)
     if not match:
-        return {"success": False, "status": "invalid_expression",
-                "error": "expected a/b + c/d = e/f"}
+        return {
+            "success": False,
+            "status": "invalid_expression",
+            "error": "expected a/b + c/d = e/f",
+        }
     a, b, op, c, d, e, f = match.groups()
     if int(b) == 0 or int(d) == 0 or int(f) == 0:
-        return {"success": False, "status": "invalid_expression",
-                "error": "denominator must not be zero"}
+        return {
+            "success": False,
+            "status": "invalid_expression",
+            "error": "denominator must not be zero",
+        }
     left = Fraction(int(a), int(b))
     right = Fraction(int(c), int(d))
     result = left + right if op == "+" else left - right
     claimed = Fraction(int(e), int(f))
     correct = claimed == result
     return {
-        "success": True, "status": "verified", "correct": correct,
+        "success": True,
+        "status": "verified",
+        "correct": correct,
         "canonical_result": f"{result.numerator}/{result.denominator}",
         "error_type": "no_error" if correct else "incorrect_final_answer",
         "explanation": (
@@ -3236,21 +3499,26 @@ async def _math_verify_fraction(request: InvocationRequest, service: Any = None)
 async def _model_upgrade_propose(request: InvocationRequest, service: Any = None) -> dict[str, Any]:
     from synapse.models.model_upgrade import build_qwen3_proposal
 
-    proposal = build_qwen3_proposal(
-        getattr(service, "workspace_root", Path.cwd())
-    )
+    proposal = build_qwen3_proposal(getattr(service, "workspace_root", Path.cwd()))
     return {
-        "success": True, "status": "awaiting_owner_approval",
-        "proposal": proposal.to_dict(), "protocol_version": PROTOCOL_VERSION,
+        "success": True,
+        "status": "awaiting_owner_approval",
+        "proposal": proposal.to_dict(),
+        "protocol_version": PROTOCOL_VERSION,
     }
 
 
-async def _model_upgrade_download(request: InvocationRequest, service: Any = None) -> dict[str, Any]:
+async def _model_upgrade_download(
+    request: InvocationRequest, service: Any = None
+) -> dict[str, Any]:
     """Approval-bound download of a pinned, first-party open-weight checkpoint."""
     import hashlib as _hash
 
     from synapse.models.model_upgrade import (
-        QWEN3_REPO, QWEN3_REVISION, QWEN3_SHARDS, build_qwen3_proposal,
+        QWEN3_REPO,
+        QWEN3_REVISION,
+        QWEN3_SHARDS,
+        build_qwen3_proposal,
     )
 
     if request.approval is None:
@@ -3269,12 +3537,20 @@ async def _model_upgrade_download(request: InvocationRequest, service: Any = Non
     root = get_model_registry().root
     target = root / QWEN3_REPO.replace("/", "--")
     try:
-        path = Path(snapshot_download(
-            repo_id=QWEN3_REPO, revision=QWEN3_REVISION,
-            local_dir=str(target), allow_patterns=[
-                "*.json", "*.txt", "LICENSE", "README.md", "*.safetensors",
-            ],
-        ))
+        path = Path(
+            snapshot_download(
+                repo_id=QWEN3_REPO,
+                revision=QWEN3_REVISION,
+                local_dir=str(target),
+                allow_patterns=[
+                    "*.json",
+                    "*.txt",
+                    "LICENSE",
+                    "README.md",
+                    "*.safetensors",
+                ],
+            )
+        )
         for shard in QWEN3_SHARDS:
             item = path / shard["path"]
             if not item.is_file():
@@ -3282,19 +3558,29 @@ async def _model_upgrade_download(request: InvocationRequest, service: Any = Non
             digest = _hash.sha256(item.read_bytes()).hexdigest()
             if digest != shard["sha256"]:
                 raise RuntimeError(f"checksum mismatch: {shard['path']}")
-        get_model_registry().declare(ModelManifest(
-            model_id=QWEN3_REPO, source=QWEN3_REPO, revision=QWEN3_REVISION,
-            local_path=str(path), status="downloaded", license="apache-2.0",
-            metadata={"verified": True, "proposal_id": proposal.proposal_id},
-        ))
+        get_model_registry().declare(
+            ModelManifest(
+                model_id=QWEN3_REPO,
+                source=QWEN3_REPO,
+                revision=QWEN3_REVISION,
+                local_path=str(path),
+                status="downloaded",
+                license="apache-2.0",
+                metadata={"verified": True, "proposal_id": proposal.proposal_id},
+            )
+        )
     except Exception as exc:
         return {
-            "success": False, "status": "failed",
+            "success": False,
+            "status": "failed",
             "error": f"{type(exc).__name__}: {exc}"[:400],
         }
     return {
-        "success": True, "status": "downloaded", "model_id": QWEN3_REPO,
-        "path": str(path), "proposal_id": proposal.proposal_id,
+        "success": True,
+        "status": "downloaded",
+        "model_id": QWEN3_REPO,
+        "path": str(path),
+        "proposal_id": proposal.proposal_id,
         "protocol_version": PROTOCOL_VERSION,
     }
 
@@ -3309,7 +3595,8 @@ async def _learning_goal(request: InvocationRequest, service: Any = None) -> dic
     owner = _owner_id(request)
     goal = parse_learning_goal(
         raw_request=str(request.params.get("request", "")),
-        owner_id=owner, tenant_id=request.principal.tenant_id,
+        owner_id=owner,
+        tenant_id=request.principal.tenant_id,
         budget_usd=float(request.params.get("budget_usd", 0)),
         deadline=request.params.get("deadline"),
     )
@@ -3317,58 +3604,78 @@ async def _learning_goal(request: InvocationRequest, service: Any = None) -> dic
     created = await service.invoke(
         NestedRequest(
             principal=request.principal,
-            action_type="personal", action_name="goal_create",
+            action_type="personal",
+            action_name="goal_create",
             params={
-                "goal_id": personal_goal_id, "owner_id": owner,
+                "goal_id": personal_goal_id,
+                "owner_id": owner,
                 "description": goal.objective,
                 "desired_outcome": f"Competency {goal.target_proficiency} on {goal.topic}",
                 "acceptance_criteria": list(goal.required_competencies),
                 "milestones": [
-                    {"id": name, "action": "learning/status", "goal_id": goal.goal_id,
-                     "title": name, "depends_on": []}
+                    {
+                        "id": name,
+                        "action": "learning/status",
+                        "goal_id": goal.goal_id,
+                        "title": name,
+                        "depends_on": [],
+                    }
                     for name in goal.milestones
                 ],
-                "priority": goal.priority, "budget_usd": goal.budget_usd,
+                "priority": goal.priority,
+                "budget_usd": goal.budget_usd,
             },
             idempotency_key=f"learning:{goal.goal_id}:goal",
-            task_id=request.task_id, trace_id=request.trace_id,
+            task_id=request.task_id,
+            trace_id=request.trace_id,
         )
     )
     if not created.success:
         return {"success": False, "status": created.status.value, "error": created.error}
     try:
-        store.create_learning_goal({
-            "goal_id": goal.goal_id, "owner_id": owner,
-            "tenant_id": request.principal.tenant_id, "contract": goal.to_dict(),
-        })
+        store.create_learning_goal(
+            {
+                "goal_id": goal.goal_id,
+                "owner_id": owner,
+                "tenant_id": request.principal.tenant_id,
+                "contract": goal.to_dict(),
+            }
+        )
     except ValueError:
         pass  # idempotent replay
     return {
-        "success": True, "status": "planned", "goal_id": goal.goal_id,
-        "personal_goal_id": personal_goal_id, "contract": goal.to_dict(),
+        "success": True,
+        "status": "planned",
+        "goal_id": goal.goal_id,
+        "personal_goal_id": personal_goal_id,
+        "contract": goal.to_dict(),
         "protocol_version": PROTOCOL_VERSION,
     }
 
 
 async def _learning_plan(request: InvocationRequest, service: Any = None) -> dict[str, Any]:
     from synapse.learning.autonomous import (
-        LearningGoal, build_curriculum, official_source,
+        LearningGoal,
+        build_curriculum,
+        official_source,
     )
     from synapse.learning.model_selection import discover_candidates
 
     store = _personal_store(service)
-    goal = store.get_learning_goal(
-        str(request.params.get("goal_id", "")), _owner_id(request)
-    ) if store else None
+    goal = (
+        store.get_learning_goal(str(request.params.get("goal_id", "")), _owner_id(request))
+        if store
+        else None
+    )
     if goal is None:
         return {"success": False, "status": "denied", "error": "learning goal not found for owner"}
     contract = goal["contract"]
     workspace_root = Path(getattr(service, "workspace_root", Path.cwd()))
-    curriculum = [item.to_dict() for item in build_curriculum(
-        LearningGoal(**contract)
-    )]
+    curriculum = [item.to_dict() for item in build_curriculum(LearningGoal(**contract))]
     return {
-        "success": True, "status": "planned", "goal_id": goal["goal_id"],
+        "success": True,
+        "status": "planned",
+        "goal_id": goal["goal_id"],
         "curriculum": curriculum,
         "sources": [official_source().to_dict()],
         "candidates": [item.to_dict() for item in discover_candidates(workspace_root)],
@@ -3379,14 +3686,17 @@ async def _learning_plan(request: InvocationRequest, service: Any = None) -> dic
 
 async def _learning_curriculum(request: InvocationRequest, service: Any = None) -> dict[str, Any]:
     from synapse.learning.curriculum_pdf import (
-        OFFICIAL_PDF_URL, fetch_curriculum_pdf,
+        OFFICIAL_PDF_URL,
+        fetch_curriculum_pdf,
     )
     from synapse.learning.source_acquisition import SourceAcquisitionError
 
     store = _personal_store(service)
-    goal = store.get_learning_goal(
-        str(request.params.get("goal_id", "")), _owner_id(request)
-    ) if store else None
+    goal = (
+        store.get_learning_goal(str(request.params.get("goal_id", "")), _owner_id(request))
+        if store
+        else None
+    )
     if goal is None:
         return {"success": False, "status": "denied", "error": "learning goal not found for owner"}
     try:
@@ -3399,7 +3709,8 @@ async def _learning_curriculum(request: InvocationRequest, service: Any = None) 
     payload = document.to_dict()
     verified = document.extraction_status == "extracted"
     store.update_learning_goal(
-        goal["goal_id"], _owner_id(request),
+        goal["goal_id"],
+        _owner_id(request),
         "curriculum_verified" if verified else "source_unavailable",
         0.25 if verified else goal["progress"],
         {"stage": "curriculum_pdf", "document": payload},
@@ -3407,7 +3718,8 @@ async def _learning_curriculum(request: InvocationRequest, service: Any = None) 
     return {
         "success": verified,
         "status": "curriculum_verified" if verified else "source_unavailable",
-        "goal_id": goal["goal_id"], "document": payload,
+        "goal_id": goal["goal_id"],
+        "document": payload,
         "protocol_version": PROTOCOL_VERSION,
     }
 
@@ -3416,7 +3728,8 @@ async def _learning_teacher(request: InvocationRequest, service: Any = None) -> 
     import uuid
 
     from synapse.learning.teacher import (
-        TeacherPolicyStore, execute_teacher_request,
+        TeacherPolicyStore,
+        execute_teacher_request,
     )
 
     store = _personal_store(service)
@@ -3432,7 +3745,8 @@ async def _learning_teacher(request: InvocationRequest, service: Any = None) -> 
     )
     if policy is None:
         return {
-            "success": False, "status": "teacher_unavailable",
+            "success": False,
+            "status": "teacher_unavailable",
             "error": "no owner-approved teacher policy for this provider/model",
         }
     request_id = f"teacher-{uuid.uuid4().hex}"
@@ -3444,12 +3758,16 @@ async def _learning_teacher(request: InvocationRequest, service: Any = None) -> 
         request_id=request_id,
     )
     store.update_learning_goal(
-        goal["goal_id"], owner, goal["status"], goal["progress"],
+        goal["goal_id"],
+        owner,
+        goal["status"],
+        goal["progress"],
         {"stage": "teacher", "outcome": outcome.to_dict()},
     )
     return {
         "success": outcome.status == "completed",
-        "status": outcome.status, "outcome": outcome.to_dict(),
+        "status": outcome.status,
+        "outcome": outcome.to_dict(),
         "protocol_version": PROTOCOL_VERSION,
     }
 
@@ -3457,13 +3775,16 @@ async def _learning_teacher(request: InvocationRequest, service: Any = None) -> 
 async def _learning_sources(request: InvocationRequest, service: Any = None) -> dict[str, Any]:
     """Fetch an allow-listed official source and ground the curriculum."""
     from synapse.learning.source_acquisition import (
-        SourceAcquisitionError, fetch_official_source,
+        SourceAcquisitionError,
+        fetch_official_source,
     )
 
     store = _personal_store(service)
-    goal = store.get_learning_goal(
-        str(request.params.get("goal_id", "")), _owner_id(request)
-    ) if store else None
+    goal = (
+        store.get_learning_goal(str(request.params.get("goal_id", "")), _owner_id(request))
+        if store
+        else None
+    )
     if goal is None:
         return {"success": False, "status": "denied", "error": "learning goal not found for owner"}
     try:
@@ -3475,7 +3796,8 @@ async def _learning_sources(request: InvocationRequest, service: Any = None) -> 
         return {"success": False, "status": "denied", "error": str(exc)[:300]}
     payload = source.to_dict()
     store.update_learning_goal(
-        goal["goal_id"], _owner_id(request),
+        goal["goal_id"],
+        _owner_id(request),
         "sources_verified" if source.verification["verified"] else "source_unavailable",
         0.2 if source.verification["verified"] else goal["progress"],
         {"stage": "sources", "source": payload},
@@ -3483,7 +3805,8 @@ async def _learning_sources(request: InvocationRequest, service: Any = None) -> 
     return {
         "success": bool(source.verification["verified"]),
         "status": "source_verified" if source.verification["verified"] else "source_unavailable",
-        "goal_id": goal["goal_id"], "source": payload,
+        "goal_id": goal["goal_id"],
+        "source": payload,
         "protocol_version": PROTOCOL_VERSION,
     }
 
@@ -3492,46 +3815,61 @@ async def _learning_corpus(request: InvocationRequest, service: Any = None) -> d
     from synapse.api.personal_datasets import PersonalExample, build_personal_manifest
     from synapse.core.invocation import InvocationRequest as NestedRequest
     from synapse.learning.autonomous import (
-        corpus_quality_report, generate_diverse_corpus,
+        corpus_quality_report,
+        generate_diverse_corpus,
     )
 
     store = _personal_store(service)
-    goal = store.get_learning_goal(
-        str(request.params.get("goal_id", "")), _owner_id(request)
-    ) if store else None
+    goal = (
+        store.get_learning_goal(str(request.params.get("goal_id", "")), _owner_id(request))
+        if store
+        else None
+    )
     if goal is None:
         return {"success": False, "status": "denied", "error": "learning goal not found for owner"}
     owner = _owner_id(request)
     records = generate_diverse_corpus(count=int(request.params.get("count", 20)))
     quality = corpus_quality_report(records)
     examples = [
-        PersonalExample(**item.to_example(owner, request.principal.tenant_id))
-        for item in records
+        PersonalExample(**item.to_example(owner, request.principal.tenant_id)) for item in records
     ]
     manifest = build_personal_manifest(
-        owner_id=owner, tenant_id=request.principal.tenant_id,
-        name=f"learning-{goal['goal_id']}", examples=examples,
+        owner_id=owner,
+        tenant_id=request.principal.tenant_id,
+        name=f"learning-{goal['goal_id']}",
+        examples=examples,
     )
     dataset_id = f"ds-{goal['goal_id']}"
     created = await service.invoke(
         NestedRequest(
             principal=request.principal,
-            action_type="personal_learning", action_name="dataset_create",
-            params={"dataset_id": dataset_id, "name": f"learning-{goal['goal_id']}",
-                    "examples": [asdict(item) for item in examples]},
+            action_type="personal_learning",
+            action_name="dataset_create",
+            params={
+                "dataset_id": dataset_id,
+                "name": f"learning-{goal['goal_id']}",
+                "examples": [asdict(item) for item in examples],
+            },
             idempotency_key=f"learning:{goal['goal_id']}:corpus",
-            task_id=request.task_id, trace_id=request.trace_id,
+            task_id=request.task_id,
+            trace_id=request.trace_id,
         )
     )
     if not created.success:
         return {"success": False, "status": created.status.value, "error": created.error}
     store.update_learning_goal(
-        goal["goal_id"], owner, "corpus_verified", 0.4,
+        goal["goal_id"],
+        owner,
+        "corpus_verified",
+        0.4,
         {"stage": "corpus", "quality": quality, "dataset_id": dataset_id},
     )
     return {
-        "success": True, "status": "corpus_verified", "goal_id": goal["goal_id"],
-        "dataset_id": dataset_id, "quality": quality,
+        "success": True,
+        "status": "corpus_verified",
+        "goal_id": goal["goal_id"],
+        "dataset_id": dataset_id,
+        "quality": quality,
         "records": [item.to_dict() for item in records],
         "protocol_version": PROTOCOL_VERSION,
     }
@@ -3540,16 +3878,17 @@ async def _learning_corpus(request: InvocationRequest, service: Any = None) -> d
 async def _learning_train(request: InvocationRequest, service: Any = None) -> dict[str, Any]:
     from synapse.learning.autonomous import diverse_fraction_exam
     from synapse.models.regression_guardian import (
-        EvaluationReport, EvaluationResult, RegressionPolicy, decide,
+        EvaluationReport,
+        EvaluationResult,
+        RegressionPolicy,
+        decide,
     )
     from synapse.training.base_training import run_local_lora_training
     from synapse.api.personal_datasets import manifest_to_samples
 
     store = _personal_store(service)
     owner = _owner_id(request)
-    goal = store.get_learning_goal(
-        str(request.params.get("goal_id", "")), owner
-    ) if store else None
+    goal = store.get_learning_goal(str(request.params.get("goal_id", "")), owner) if store else None
     if goal is None:
         return {"success": False, "status": "denied", "error": "learning goal not found for owner"}
     base_model = str(request.params.get("base_model") or "")
@@ -3559,14 +3898,20 @@ async def _learning_train(request: InvocationRequest, service: Any = None) -> di
         return {"success": False, "status": "conflict", "error": "dataset or base model missing"}
     workspace_root = Path(getattr(service, "workspace_root", Path.cwd())).expanduser().resolve()
     samples = manifest_to_samples(dataset["manifest"])
-    adapter_name = "learn_" + hashlib.sha256(
-        f"{owner}|{goal['goal_id']}|{dataset['manifest']['digest']}".encode()
-    ).hexdigest()[:20]
+    adapter_name = (
+        "learn_"
+        + hashlib.sha256(
+            f"{owner}|{goal['goal_id']}|{dataset['manifest']['digest']}".encode()
+        ).hexdigest()[:20]
+    )
     result = run_local_lora_training(
-        base_model=base_model, workspace_root=workspace_root,
-        samples=samples, steps=int(request.params.get("steps", 1)),
+        base_model=base_model,
+        workspace_root=workspace_root,
+        samples=samples,
+        steps=int(request.params.get("steps", 1)),
         max_length=int(request.params.get("max_length", 96)),
-        require_gpu=False, adapter_name=adapter_name,
+        require_gpu=False,
+        adapter_name=adapter_name,
     )
     if not result["success"]:
         return {"success": False, "status": result["status"], "result": result}
@@ -3584,53 +3929,78 @@ async def _learning_train(request: InvocationRequest, service: Any = None) -> di
     )
     results = [
         EvaluationResult(
-            category=category, dataset_id="learning-sealed-exam", protocol_version=PROTOCOL_VERSION,
-            metric="deterministic_answer_match", baseline_version="base",
+            category=category,
+            dataset_id="learning-sealed-exam",
+            protocol_version=PROTOCOL_VERSION,
+            metric="deterministic_answer_match",
+            baseline_version="base",
             candidate_version=adapter_name,
             baseline_score=sum(baseline[category]) / len(baseline[category]),
             candidate_score=sum(candidate[category]) / len(candidate[category]),
-            confidence=0.6, evidence={"n": len(baseline[category])},
+            confidence=0.6,
+            evidence={"n": len(baseline[category])},
         )
         for category in sorted(baseline)
     ]
     report = EvaluationReport(
-        report_id=f"learning-{adapter_name}", model_id=owner,
-        baseline_version="base", candidate_version=adapter_name,
-        evaluator="subject_exam_cpu", results=results,
+        report_id=f"learning-{adapter_name}",
+        model_id=owner,
+        baseline_version="base",
+        candidate_version=adapter_name,
+        evaluator="subject_exam_cpu",
+        results=results,
         training_dataset_ids=[dataset["manifest"]["digest"]],
         holdout_dataset_ids=["learning-sealed-exam"],
     )
-    decision = decide(report, RegressionPolicy(
-        required_categories=frozenset(item.category for item in results)
-    ), authorized=True)
+    decision = decide(
+        report,
+        RegressionPolicy(required_categories=frozenset(item.category for item in results)),
+        authorized=True,
+    )
     artifact = {
-        "adapter_path": str(adapter_path), "adapter_name": adapter_name,
+        "adapter_path": str(adapter_path),
+        "adapter_name": adapter_name,
         "adapter_hash": hashlib.sha256(
             (adapter_path / "adapter_model.safetensors").read_bytes()
         ).hexdigest(),
         "dataset_hash": dataset["manifest"]["digest"],
-        "training": result["training"], "baseline": baseline, "candidate": candidate,
+        "training": result["training"],
+        "baseline": baseline,
+        "candidate": candidate,
         "decision": decision.model_dump(),
     }
     status = (
-        "personal_release_eligible" if decision.status == "promote"
+        "personal_release_eligible"
+        if decision.status == "promote"
         else "keep_candidate" if decision.status == "keep_candidate" else "reject"
     )
-    store.create_personal_adapter({
-        "adapter_id": adapter_name, "owner_id": owner,
-        "tenant_id": request.principal.tenant_id,
-        "base_hash": result["training"]["base_model_hash"],
-        "dataset_hash": dataset["manifest"]["digest"],
-        "status": status, "artifact": artifact,
-    })
+    store.create_personal_adapter(
+        {
+            "adapter_id": adapter_name,
+            "owner_id": owner,
+            "tenant_id": request.principal.tenant_id,
+            "base_hash": result["training"]["base_model_hash"],
+            "dataset_hash": dataset["manifest"]["digest"],
+            "status": status,
+            "artifact": artifact,
+        }
+    )
     store.update_learning_goal(
-        goal["goal_id"], owner, "training_completed", 0.8,
+        goal["goal_id"],
+        owner,
+        "training_completed",
+        0.8,
         {"stage": "training", "decision": decision.status, "adapter_id": adapter_name},
     )
     return {
-        "success": True, "status": "training_completed", "goal_id": goal["goal_id"],
-        "adapter_id": adapter_name, "learning_status": status,
-        "guardian": decision.status, "baseline": baseline, "candidate": candidate,
+        "success": True,
+        "status": "training_completed",
+        "goal_id": goal["goal_id"],
+        "adapter_id": adapter_name,
+        "learning_status": status,
+        "guardian": decision.status,
+        "baseline": baseline,
+        "candidate": candidate,
         "weight_update": artifact["adapter_hash"],
         "protocol_version": PROTOCOL_VERSION,
     }
@@ -3645,8 +4015,11 @@ async def _learning_status(request: InvocationRequest, service: Any = None) -> d
     if goal is None:
         return {"success": False, "status": "denied", "error": "learning goal not found for owner"}
     return {
-        "success": True, "status": goal["status"], "goal_id": goal["goal_id"],
-        "progress": goal["progress"], "evidence": goal["evidence"],
+        "success": True,
+        "status": goal["status"],
+        "goal_id": goal["goal_id"],
+        "progress": goal["progress"],
+        "evidence": goal["evidence"],
         "protocol_version": PROTOCOL_VERSION,
     }
 
@@ -3655,9 +4028,7 @@ async def _learning_status(request: InvocationRequest, service: Any = None) -> d
 # Growth network and autonomy
 # ----------------------------------------------------------------------
 def _growth_workspace(service: Any) -> Path:
-    return Path(
-        getattr(service, "workspace_root", Path.cwd())
-    ).expanduser().resolve()
+    return Path(getattr(service, "workspace_root", Path.cwd())).expanduser().resolve()
 
 
 def _growth_network(service: Any):
@@ -3697,9 +4068,7 @@ async def _growth_record(request: InvocationRequest, service: Any = None) -> dic
     return {**result, "protocol_version": PROTOCOL_VERSION}
 
 
-async def _growth_autonomy_pause(
-    request: InvocationRequest, service: Any = None
-) -> dict[str, Any]:
+async def _growth_autonomy_pause(request: InvocationRequest, service: Any = None) -> dict[str, Any]:
     return {
         "status": _growth_autonomy(service).pause(),
         "protocol_version": PROTOCOL_VERSION,
@@ -3715,9 +4084,7 @@ async def _growth_autonomy_resume(
     }
 
 
-async def _growth_autonomy_tick(
-    request: InvocationRequest, service: Any = None
-) -> dict[str, Any]:
+async def _growth_autonomy_tick(request: InvocationRequest, service: Any = None) -> dict[str, Any]:
     loop = _growth_autonomy(service)
     cycle = await loop.tick()
     return {
@@ -3727,9 +4094,7 @@ async def _growth_autonomy_tick(
     }
 
 
-async def _growth_autonomy_train(
-    request: InvocationRequest, service: Any = None
-) -> dict[str, Any]:
+async def _growth_autonomy_train(request: InvocationRequest, service: Any = None) -> dict[str, Any]:
     loop = _growth_autonomy(service)
     outcome = await loop.train_now(force=bool(request.params.get("force", False)))
     return {
@@ -3777,9 +4142,7 @@ async def _learning_optimize_prompts(
     from synapse.learning.engine import get_learning_engine
 
     engine = get_learning_engine()
-    result = await engine.optimize_prompts(
-        str(request.params.get("agent_name", "runtime_agent"))
-    )
+    result = await engine.optimize_prompts(str(request.params.get("agent_name", "runtime_agent")))
     return result
 
 
@@ -3792,7 +4155,9 @@ async def _benchmark_run(request: InvocationRequest, service: Any = None) -> dic
     from synapse.harnesses.hallmark import get_hallmark_harness
 
     harness = get_hallmark_harness()
-    report = await harness.run_benchmark(suite_id=str(request.params.get("suite_id", "core_eval_v1")))
+    report = await harness.run_benchmark(
+        suite_id=str(request.params.get("suite_id", "core_eval_v1"))
+    )
     return report.to_dict()
 
 
@@ -3803,9 +4168,12 @@ def register_platform_actions(service: Any) -> None:
     """Register every action the HTTP layer is allowed to execute."""
     service.register(
         ActionManifest(
-            action_type="math", action_name="verify_fraction",
-            required_capabilities=("code:analyze",), risk_level=1,
-            requires_approval=False, resource_scope="none",
+            action_type="math",
+            action_name="verify_fraction",
+            required_capabilities=("code:analyze",),
+            risk_level=1,
+            requires_approval=False,
+            resource_scope="none",
             description="Deterministic exact fraction verification (not model training).",
         ),
         _math_verify_fraction,
@@ -3969,6 +4337,7 @@ def register_platform_actions(service: Any) -> None:
         ("activate", _personal_activate, ("model:activate",), 3, True, "none"),
         ("rollback", _personal_rollback, ("model:activate",), 3, True, "none"),
     ):
+
         async def _bound_personal_learning(
             request: InvocationRequest, _handler=handler
         ) -> dict[str, Any]:
@@ -4000,6 +4369,7 @@ def register_platform_actions(service: Any) -> None:
         ("train", _learning_train, ("model:train",), 4, True, "workspace"),
         ("status", _learning_status, ("goal:read",), 1, False, "none"),
     ):
+
         async def _bound_learning(request: InvocationRequest, _handler=handler) -> dict[str, Any]:
             return await _handler(request, service=service)
 
@@ -4034,6 +4404,7 @@ def register_platform_actions(service: Any) -> None:
         ("memory_delete", _memory_personal_delete, "memory:write", 2),
         ("memory_export", _memory_personal_export, "memory:read", 1),
     ):
+
         async def _bound_personal(request: InvocationRequest, _handler=handler) -> dict[str, Any]:
             return await _handler(request, service=service)
 
@@ -4096,10 +4467,18 @@ def register_platform_actions(service: Any) -> None:
         ("prepare_transfer", _code_prepare_transfer, ("code:analyze",), 1, False, "none"),
         ("resume", _code_resume, ("code:analyze",), 1, False, "none"),
         ("run_tests", _code_run_tests, ("code:analyze", "fs:read"), 3, True, "workspace"),
-        ("verify_fix", _code_verify_fix, ("code:analyze", "memory:write", "goal:manage"), 2, False, "none"),
+        (
+            "verify_fix",
+            _code_verify_fix,
+            ("code:analyze", "memory:write", "goal:manage"),
+            2,
+            False,
+            "none",
+        ),
         ("status", _code_status, ("code:analyze",), 1, False, "none"),
         ("status_list", _code_status_list, ("code:analyze",), 1, False, "none"),
     ):
+
         async def _bound_code(request: InvocationRequest, _handler=handler) -> dict[str, Any]:
             return await _handler(request, service=service)
 
@@ -4270,9 +4649,7 @@ def register_platform_actions(service: Any) -> None:
                 risk_level=command_risk,
                 requires_approval=command_risk >= approval_risk_threshold(),
                 resource_scope=(
-                    "workspace"
-                    if command.name in {"audit", "ast", "patch"}
-                    else "none"
+                    "workspace" if command.name in {"audit", "ast", "patch"} else "none"
                 ),
                 description=f"Slash command: /{command.name}",
             ),
@@ -4416,6 +4793,66 @@ def register_platform_actions(service: Any) -> None:
         ),
         lambda request: _patch_apply(request, service=service),
     )
+
+    from synapse.api.development_teaching_actions import (
+        register_development_teaching_actions,
+    )
+
+    register_development_teaching_actions(service)
+
+    from synapse.api.settings_actions import register_settings_actions
+
+    register_settings_actions(service)
+
+    from synapse.api.ha_actions import register_ha_actions
+
+    register_ha_actions(service)
+
+    from synapse.api.integration_actions import register_integration_actions
+
+    register_integration_actions(service)
+
+    from synapse.api.checkpoint_actions import register_checkpoint_actions
+
+    register_checkpoint_actions(service)
+
+    from synapse.api.replication_actions import register_replication_actions
+
+    register_replication_actions(service)
+
+    from synapse.api.taskboard_actions import register_taskboard_actions
+
+    register_taskboard_actions(service)
+
+    from synapse.api.cognition_actions import register_cognition_actions
+
+    register_cognition_actions(service)
+
+    from synapse.api.learning_cycle_actions import register_learning_cycle_actions
+
+    register_learning_cycle_actions(service)
+
+    from synapse.api.task_feedback_actions import register_task_feedback_actions
+
+    register_task_feedback_actions(service)
+
+    from synapse.api.neural_core_actions import register_neural_core_actions
+
+    register_neural_core_actions(service)
+
+    from synapse.api.horizon_actions import register_horizon_actions
+
+    register_horizon_actions(service)
+
+    from synapse.api.core_development_actions import (
+        register_core_development_actions,
+    )
+
+    register_core_development_actions(service)
+
+    from synapse.api.agent_run_actions import register_agent_run_actions
+
+    register_agent_run_actions(service)
 
 
 def shipped_capabilities() -> tuple[str, ...]:

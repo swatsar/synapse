@@ -55,6 +55,20 @@ DEFAULT_OPERATOR_CAPABILITIES: tuple[str, ...] = (
     "goal:read",
     "goal:manage",
     "computer:inspect",
+    "config:write",
+    "system:restore",
+    "integrations:write",
+    "replication:sync",
+    "taskboard:read",
+    "taskboard:write",
+    "taskboard:claim",
+    "taskboard:manage",
+    "cognition:read",
+    "cognition:write",
+    "cognition:manage",
+    "horizon:read",
+    "horizon:write",
+    "horizon:manage",
 )
 
 # Kept explicit so deployments that separate roles can grant these to a

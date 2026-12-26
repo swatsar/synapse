@@ -1,9 +1,12 @@
 """Immutable verified-only dataset snapshots built from ExperienceStore."""
+
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -13,6 +16,13 @@ from typing import Any
 from synapse.experience.store import ExperienceRecord, ExperienceStore, training_identity
 
 PROTOCOL_VERSION = "1.0"
+_SNAPSHOT_ID_RE = re.compile(r"^ds_[A-Za-z0-9_-]{1,80}$")
+_DERIVED_METADATA_KEYS = (
+    "seed",
+    "verified_record_count",
+    "source_record_count",
+    "duplicate_records_dropped",
+)
 
 
 def _hash_payload(value: Any) -> str:
@@ -45,6 +55,43 @@ class DatasetSnapshot:
             "metadata": self.metadata,
             "protocol_version": PROTOCOL_VERSION,
         }
+
+
+def _manifest_payload_from_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
+    """Reconstruct the exact payload hashed at creation time.
+
+    Snapshots persist derived metadata counters (record counts, seed) for
+    operators; those were not part of the original manifest. Remove them
+    before recomputing the content address.
+    """
+    metadata = dict(payload.get("metadata") or {})
+    seed = metadata.pop("seed", None)
+    for key in _DERIVED_METADATA_KEYS:
+        metadata.pop(key, None)
+    return {
+        "schema_version": payload.get("schema_version", ""),
+        "source_record_ids": list(payload.get("source_record_ids") or []),
+        "train_ids": list(payload.get("train_ids") or []),
+        "dev_ids": list(payload.get("dev_ids") or []),
+        "holdout_ids": list(payload.get("holdout_ids") or []),
+        "seed": seed if seed is not None else 0,
+        "metadata": metadata,
+    }
+
+
+def _validate_splits(payload: dict[str, Any]) -> None:
+    source = list(payload.get("source_record_ids") or [])
+    train = list(payload.get("train_ids") or [])
+    dev = list(payload.get("dev_ids") or [])
+    holdout = list(payload.get("holdout_ids") or [])
+    if len(source) != len(set(source)):
+        raise ValueError("Dataset snapshot has duplicate source record ids")
+    if any(len(split) != len(set(split)) for split in (train, dev, holdout)):
+        raise ValueError("Dataset snapshot split contains duplicate ids")
+    if set(train) & set(dev) or set(train) & set(holdout) or set(dev) & set(holdout):
+        raise ValueError("Dataset snapshot splits overlap")
+    if set(train) | set(dev) | set(holdout) != set(source):
+        raise ValueError("Dataset snapshot splits do not cover source records")
 
 
 class DatasetSnapshotStore:
@@ -87,7 +134,9 @@ class DatasetSnapshotStore:
         # record this yields train=[one], dev=(), holdout=(), which preflight
         # rejects via non_empty_holdout_required while still allowing the
         # operator to create the snapshot.
-        dev_end = max(train_end, min(len(shuffled) - 1, train_end + max(1, int(len(shuffled) * dev_ratio))))
+        dev_end = max(
+            train_end, min(len(shuffled) - 1, train_end + max(1, int(len(shuffled) * dev_ratio)))
+        )
         train_ids = tuple(shuffled[:train_end])
         dev_ids = tuple(shuffled[train_end:dev_end])
         holdout_ids = tuple(shuffled[dev_end:])
@@ -109,16 +158,29 @@ class DatasetSnapshotStore:
             holdout_ids=holdout_ids,
             manifest_hash=_hash_payload(manifest),
             created_at=datetime.now(UTC).isoformat(),
-            metadata={**(metadata or {}), "seed": seed, "verified_record_count": len(records), "source_record_count": source_count, "duplicate_records_dropped": source_count - len(records)},
+            metadata={
+                **(metadata or {}),
+                "seed": seed,
+                "verified_record_count": len(records),
+                "source_record_count": source_count,
+                "duplicate_records_dropped": source_count - len(records),
+            },
         )
         path = self.root / f"{snapshot.snapshot_id}.json"
-        path.write_text(json.dumps(snapshot.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(
+            json.dumps(snapshot.to_dict(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(temporary, path)
         return snapshot
 
     def list(self) -> list[dict[str, Any]]:
         """List persisted immutable snapshot manifests."""
         snapshots: list[dict[str, Any]] = []
-        for path in sorted(self.root.glob("ds_*.json"), key=lambda item: item.stat().st_mtime, reverse=True):
+        for path in sorted(
+            self.root.glob("ds_*.json"), key=lambda item: item.stat().st_mtime, reverse=True
+        ):
             try:
                 snapshots.append(json.loads(path.read_text(encoding="utf-8")))
             except (OSError, ValueError):
@@ -126,11 +188,22 @@ class DatasetSnapshotStore:
         return snapshots
 
     def load(self, snapshot_id: str) -> DatasetSnapshot:
-        path = self.root / f"{snapshot_id}.json"
+        if not isinstance(snapshot_id, str) or not _SNAPSHOT_ID_RE.fullmatch(snapshot_id):
+            raise ValueError("Invalid snapshot id")
+        path = (self.root / f"{snapshot_id}.json").resolve()
+        if path.parent != self.root:
+            raise ValueError("Snapshot path escapes snapshot store")
         if not path.is_file():
             raise FileNotFoundError(snapshot_id)
         payload = json.loads(path.read_text(encoding="utf-8"))
-        payload.pop("protocol_version", None)
+        if not isinstance(payload, dict):
+            raise ValueError("Dataset snapshot payload must be an object")
+        if payload.get("snapshot_id") != snapshot_id:
+            raise ValueError("Dataset snapshot id mismatch")
+        manifest = _manifest_payload_from_snapshot(payload)
+        if _hash_payload(manifest) != payload.get("manifest_hash"):
+            raise ValueError("Dataset snapshot manifest hash mismatch")
+        _validate_splits(payload)
         return DatasetSnapshot(
             snapshot_id=payload["snapshot_id"],
             schema_version=payload["schema_version"],

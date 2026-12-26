@@ -201,6 +201,10 @@ class RuntimeContainer:
             self.set_checkpoint_manager(orch.checkpoint_manager)
         if orch is not None and hasattr(self, "agent_lifecycle"):
             self.agent_lifecycle.bind_orchestrator(orch)
+        if orch is not None and getattr(self, "invocation_service", None) is not None:
+            memory = getattr(orch, "memory_store", None)
+            if memory is not None:
+                self.invocation_service.memory_store = memory
 
     def set_checkpoint_manager(self, manager: Any) -> None:
         """Bind the orchestrator-owned checkpoint store to the invocation gate."""

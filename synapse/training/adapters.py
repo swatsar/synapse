@@ -12,6 +12,8 @@ promoted adapter so a stale pointer can never disable self-development.
 """
 from __future__ import annotations
 
+PROTOCOL_VERSION = "1.0"
+
 import json
 import os
 from datetime import UTC, datetime

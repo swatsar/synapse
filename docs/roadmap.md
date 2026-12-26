@@ -126,6 +126,61 @@ Strategic development roadmap for Synapse Platform (12-18 months).
 
 ---
 
+### Phase 9: User-Directed Cognitive Development (In Progress)
+
+**Status:** Experimental — central hypothesis not yet proven end-to-end
+
+This phase implements the three central pillars of the Synapse research
+paradigm without duplicating existing platform infrastructure:
+
+- **Pillar I — User Development Vector** (`synapse/development/`): goals,
+  capability graph, gap detection, deterministic adaptive curriculum, privacy
+  and training permissions, HTTP controls under `/api/v1/development`.
+- **Pillar II — Interactive Teacher-Student Learning** (`synapse/learning/sessions.py`):
+  auditable teaching sessions, student questions with authorship, verified
+  demonstrations and artefacts, and teacher-free independent examination.
+- **Pillar III — Lifelong Capability Retention**: runtime outcomes are reflected
+  in the development vector; teacher material becomes training experience only
+  with confirmed usage rights and independent verification. Existing model
+  lineage, regression and sealed-holdout infrastructure remain the foundation.
+
+**Acceptance for this phase:**
+
+- [x] Development vector round-trips and accumulates outcomes in one workspace
+- [x] Goal cancellation and gap detection work over HTTP
+- [x] Teaching sessions record provenance and authorship
+- [x] Independent examination scores model-only and assisted performance separately
+- [x] Experience bridge rejects unverified or unlicensed teacher output
+- [x] Owner-gated teaching → verified experience → candidate LoRA pipeline
+- [x] Trajectory A run against the sealed P1.17 holdout (n=20, non-significant)
+- [x] Trajectory B and return-to-A check (negative retention: −0.15 on A)
+- [x] deterministic capability routing restores A on the combined suite (0.700)
+- [x] larger n=80 evaluation of the same adapters (A gain did not replicate)
+- [x] n=80 replay ablation: rehearsal did not improve A retention (−0.0875, p=0.0654); routed, replay and no-replay are statistically indistinguishable
+- [~] statistically powered central demonstration (3-seed replication ran; rehearsal effect on A contradictory & not significant after Holm; B acquisition robust; H4/H6 not established). Owner-ready 4-arm factorial pre-registration + fail-closed preflight added (`docs/models/powered-factorial-protocol.md`); **4-arm runner + real token accounting implemented and tested**; extended sealed A exam + freeze/verify implemented; GPU run still blocked on owner approval, GPU budget, **strict token matching** and the frozen-exam hash; no scientific result.
+
+---
+
+### Phase 11: Neural Genesis & Experimental Validation (Experimental / In Progress)
+
+**Status:** Experimental — bounded real GPU run completed within 60–90 min
+budget (61.32 min official stages; 71.45 min including discarded defective P5
+diagnostic); central hypothesis `max Q·R/C` still **not proven**. Not COMPLETE,
+not AGI, no retention/hybrid-superiority claim. Full report:
+`docs/architecture/phase11-report.md`; frozen pre-registration:
+`docs/models/phase11-preregistration.md`.
+
+- [x] P0 math/gradient/mask/MoE/grad-accum verification and process-tree flake fix
+- [x] P1 real 107K/1M core + Dense baselines on bounded TinyStories/WikiText-2 + synthetic; resume equivalence exact; all finite
+- [x] P2 six local byte-level tasks + bounded text; official metadata verified (BabyLM/BLiMP/RULER/LongMemEval/BFCL `verified_not_run`, no official scores)
+- [x] P3 five real parameter-matched architecture arms (6 seeds); **H3a not confirmed** (mean diff 0.0097 nats < 0.05, exact sign-flip p=0.1875); no Holm-significant secondary contrast
+- [x] P4 sequential/joint/replay continual learning (n=3); descriptive only, all p≥0.25 (underpowered)
+- [x] P5 controlled 107K→1M growth: H5a function preservation confirmed; H5b FLOPs proxy saving yes / wall-clock no; H5c not confirmed; H5d partial; disclosed dead-unit initialization fix and rerun
+- [~] official benchmark harness integration (requires long-context/tooling/fine-tuning stacks and separate owner approval); larger powered replication remains open
+- Verification: targeted Phase 11 41 passed; `-m unit` 938 passed / 1 skipped; `-m api` 67 passed; full unfiltered `pytest -q -n 8 --basetemp=<outside repo>` 3018 passed / 50 skipped in 273.75 s; `black`/`flake8` clean on 16 checked files
+
+---
+
 ## Future Development Directions
 
 ### Enterprise Hardening & Optimization (Q4 2026)

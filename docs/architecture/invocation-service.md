@@ -52,6 +52,75 @@ policy, resource scope, version and description.
 | `model/snapshot` | `model:train` | 2 | no | optional | workspace |
 | `model/adapter_activate` | `model:activate` | 4 | yes | optional | workspace |
 | `node/inspect` | `node:inspect` | 1 | no | optional | node registry |
+| `development/upsert_vector` | `profile:write` | 2 | no | optional | none |
+| `development/add_goal` | `goal:manage` | 2 | no | optional | none |
+| `development/cancel_goal` | `goal:manage` | 2 | no | optional | none |
+| `development/detect_gaps` | `goal:read` | 1 | no | optional | none |
+| `teaching/create_session` | `memory:write` | 2 | no | optional | none |
+| `teaching/add_question` | `memory:write` | 2 | no | optional | none |
+| `teaching/add_explanation` | `memory:write` | 2 | no | optional | none |
+| `teaching/examine` | `memory:write` | 2 | no | optional | none |
+| `teaching/complete` | `memory:write` | 2 | no | optional | none |
+| `settings/backup` | `fs:write` | 2 | no | optional | none |
+| `settings/set_env` | `config:write` | 4 | yes | required | none |
+| `settings/delete_env` | `config:write` | 4 | yes | required | none |
+| `settings/restore` | `system:restore` | 5 | yes | required | none |
+| `integrations/upsert_mcp` | `integrations:write` | 3 | yes | required | none |
+| `integrations/delete_mcp` | `integrations:write` | 2 | no | optional | none |
+| `integrations/update_executor` | `integrations:write` | 2 | no | optional | none |
+| `integrations/update_executor_write` | `integrations:write` | 4 | yes | required | none |
+| `integrations/update_plugin_state` | `integrations:write` | 4 | yes | required | none |
+| `integrations/reset_quota` | `integrations:write` | 1 | no | optional | none |
+| `integrations/sync_agents` | `integrations:write` | 2 | no | optional | none |
+| `ha/drain` | `routing:write` | 3 | yes | required | none |
+| `ha/activate` | `routing:write` | 3 | yes | required | none |
+| `ha/quorum` | `routing:write` | 4 | yes | required | none |
+| `checkpoint/restore` | `system:restore` | 4 | yes | required | none |
+| `replica/peer_register` | `replication:sync` | 3 | yes | required | none |
+| `replica/sync_apply` | `replication:sync` | 4 | yes | required | none |
+| `replica/sync_push` | `replication:sync` | 4 | yes | required | none |
+| `replica/sync_resolve` | `replication:sync` | 3 | yes | required | none |
+| `taskboard/post` | `taskboard:write` | 1 | no | optional | none |
+| `taskboard/message` | `taskboard:write` | 1 | no | optional | none |
+| `taskboard/claim` | `taskboard:claim` | 1 | no | optional | none |
+| `taskboard/heartbeat` | `taskboard:claim` | 1 | no | optional | none |
+| `taskboard/release` | `taskboard:claim` | 1 | no | optional | none |
+| `taskboard/submit` | `taskboard:claim` | 2 | no | optional | none |
+| `taskboard/accept` | `taskboard:manage` | 2 | no | optional | none |
+| `taskboard/reject` | `taskboard:manage` | 2 | no | optional | none |
+| `taskboard/cancel` | `taskboard:manage` | 2 | no | optional | none |
+| `cognition/memory_retain` | `cognition:write` | 1 | no | optional | none |
+| `cognition/memory_consolidate` | `cognition:write` | 2 | no | optional | none |
+| `cognition/memory_forget` | `cognition:manage` | 2 | no | optional | none |
+| `cognition/conflict_resolve` | `cognition:manage` | 2 | no | optional | none |
+| `cognition/project_create` | `cognition:write` | 1 | no | optional | none |
+| `cognition/project_phase` | `cognition:write` | 1 | no | optional | none |
+| `cognition/project_status` | `cognition:write` | 1 | no | optional | none |
+| `cognition/link_task` | `cognition:write` | 1 | no | optional | none |
+| `cognition/project_checkpoint` | `cognition:write` | 1 | no | optional | none |
+| `cognition/team_compose` | `cognition:read` | 1 | no | optional | none |
+| `cognition/evolution_assess` | `cognition:read` | 1 | no | optional | none |
+| `growth/learning_sync` | `memory:write` | 2 | no | optional | none |
+| `growth/learning_curriculum` | `memory:write` | 2 | no | optional | none |
+| `growth/learning_practice` | `llm:route`, `memory:write` | 2 | no | optional | none |
+| `growth/learning_cycle` | `memory:write`, `cognition:write` | 2 | no | optional | none |
+| `task/feedback` | `memory:write` | 2 | no | optional | none |
+| `neural_core/train` | `model:train` | 4 | yes | required | none |
+| `neural_core/self_improve` | `model:train` | 4 | yes | required | none |
+| `neural_core/replicate` | `replication:export` | 3 | yes | required | none |
+| `neural_core/self_develop` | `model:train` | 4 | yes | required | none |
+| `core_agent/create` | `agent:lifecycle` | 2 | no | optional | none |
+| `core_agent/manage` | `agent:lifecycle` | 2 | no | optional | none |
+| `core_agent/replicate` | `agent:lifecycle` | 2 | no | optional | none |
+| `agent_task/submit` | `agent:invoke` | 4 | yes | required | none |
+| `agent_task/cancel` | `agent:lifecycle` | 2 | no | optional | none |
+| `horizon/create` | `horizon:write` | 2 | no | optional | none |
+| `horizon/record_step` | `horizon:write` | 2 | no | optional | none |
+| `horizon/retry_step` | `horizon:write` | 2 | no | optional | none |
+| `horizon/pause` | `horizon:write` | 1 | no | optional | none |
+| `horizon/resume` | `horizon:write` | 1 | no | optional | none |
+| `horizon/cancel` | `horizon:manage` | 2 | no | optional | none |
+| `horizon/checkpoint` | `horizon:write` | 1 | no | optional | none |
 
 The approval threshold is `SYNAPSE_APPROVAL_RISK_THRESHOLD` (default 3).
 

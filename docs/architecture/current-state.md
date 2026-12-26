@@ -255,18 +255,96 @@ at all — it is neither a working rollback nor a hidden bypass.
 
 ### Known limits of this slice
 
-- The remaining mutating routes that are still direct by design are only
-  `/settings/env` and `/settings/restore/{backup_id}`, which honestly return
-  `501` with no side effect. Provider configuration, routing policy, model
-  lifecycle, training/adapter mutations, external agent run/connect,
-  replication import/export, memory, LLM/embedded agent lifecycle, growth and
-  autonomy, `/platform/learning/*` and `/platform/benchmarks/run` are now
-  routed through `InvocationService` manifests. `/settings/env` and
-  `/settings/restore/{backup_id}` are deliberately left unimplemented rather
-  than faked through the gate.
-- `POST/DELETE /settings/env` and `POST /settings/restore/{backup_id}` would be
-  high-risk configuration/data mutations if implemented. They are deliberately
-  left unimplemented rather than faked through the gate.
+- Direct-execution closure for Phase 9: `/api/v1/development/*` mutations and
+  `/api/v1/teaching/*` mutations now have server-owned manifests and handlers
+  (`synapse/api/development_teaching_actions.py`, tests
+  `tests/unit/test_development_teaching_gate.py`,
+  `tests/api/test_development_teaching_api.py`). Read paths no longer persist
+  a default vector.
+- Settings mutations now go through the gate too (`synapse/api/settings_actions.py`):
+  backup is risk 2 (`fs:write`), environment overrides are risk 4
+  (`config:write`, approval + idempotency required), and backup restore is
+  risk 5 (`system:restore`, approval + idempotency required). Restore markers
+  live under the workspace `.synapse/restore_pending`, validate the backup
+  SQLite integrity and backup-directory confinement, and are applied at the
+  next startup (or via the repaired CLI). HA manager import and missing
+  container health handling were fixed (tests `tests/unit/test_ha_failover.py`,
+  `tests/unit/test_restore.py`, `tests/api/test_settings_api.py`).
+- Remaining ungated surfaces are still inventoried below.
+- Full-suite run on 2026-12-25: **2954 passed, 49 skipped, 1 failed**
+  (unit marker 902 passed/1 skipped; API marker 67 passed; 3004 collected,
+  738.02s). The one failure was the same transient timing test
+  (`tests/unit/test_managed_agent_runs.py::test_opencode_stop_waits_for_the_process_tree`,
+  8s child-process cleanup timeout under full-suite load); it passes alone
+  (2.02s) and passed in two previous full runs, so the race is not claimed permanently fixed. `tests/api/test_router_api.py` now isolates its workspace via
+  `tmp_path`, removing dependence on persisted mycelial route history. Coverage after earlier
+  baseline fixes, HA/integration/checkpoint/replica peer-sync gate extension,
+  dataset-snapshot hash/split verification, bundle path/size/atomic hardening,
+  peer-sync persistence/URL validation, CLI harness receipt contract, durable
+  task board/tasker (`/api/v1/taskboard/*`, 7 tests), ACA stage-0 cognitive
+  shell (`/api/v1/cognition/*`, 10 tests: six-kind memory with consolidation,
+  project phases/checkpoints/resume tied to task-board progress, deterministic
+  team composition over real grants, governed L1–L5 preflight), comprehensive
+  learning cycle (`/api/v1/growth/learning/*`, 7 tests: external-teacher/local/
+  self-study classification, verified curriculum, bounded local practice with
+  acceptance-criteria verification, readiness and cognitive-memory reflection),
+  automatic autonomy learning-reflection scheduler + opt-in bounded local
+  practice (16 autonomy tests), gated task feedback (`task/feedback`,
+  4 API tests), the stage-1 own hybrid neural core
+  (`/api/v1/neural-core/*`, 22 tests: byte tokenizer/config/registry/corpus,
+  attention+SSM+MoE/value/world forward-backward/causality/generate,
+  owner-approval fail-closed, immutable candidate versioning/resume/no
+  activation, int8 checkpoint compression, read-only own-weight summaries,
+  owner-approved self-improvement from latest candidate weights with
+  `weight_update` and untouched parent, declarative core-agent profiles with
+  lifecycle/replication, exact SHA-256-verified candidate replication and the
+  explicit owner-approved self-development loop), durable long-horizon
+  coding/computer plan coordination (`/api/v1/horizon/*`, 4 tests: scoped
+  plans/steps/checkpoints/budgets/retries/pause/resume/cancel, allowlisted
+  gated action descriptors, capability denial) and bounded memory context
+  packing (`/api/v1/cognition/context`). Managed agent tasks are now gated
+  via `agent_task/submit|cancel`; remaining production blockers are
+  workspace/session/approval/log UI routes outside the gate (task feedback is
+  now gated via `task/feedback`);
+  no authenticated/signed live peer transport; no Docker/production smoke with
+  real credentials; and the unproven central scientific hypothesis (GPU run
+  still owner-blocked). ACA has stage 0 plus a miniature own stage-1 core
+  prototype (~107k params, candidate-only); stage-3 hybrid diagnostics (RoPE/
+  GQA/latent-KV/MTP/QK-Clip flags, MuonClip-style optimizer, preference/MTP/
+  SAE/scaling-law/GRPO diagnostics, read-only `hardware_report`) are
+  EXPERIMENTAL additive research code, not a trained 50–300M hybrid core;
+  read-only `evolution_objective`/`compare_candidates` diagnostics, bounded
+  Training Engine slice (gradient accumulation/checkpointing/stability) and the
+  reproducible tiny baseline are engineering evidence only; the central
+  hypothesis `max Q·R/C` and the owner's risk register are documented in
+  `docs/architecture/central-hypothesis.md` / `risk-register.md` with a feature
+  freeze until pre-registered proof;
+  `docs/architecture/neural-core-audit.md` records 26 formulas classified as
+  full/simplified/diagnostic/hypothesis and honest open issues (tiny baseline
+  `mean_cross_entropy=12.152993` > `ln(259)≈5.557`, `next_byte_accuracy=0.0`,
+  `qk_clip_tau` not limiting attention logits, step-loss-only scaling-law fit,
+  router z-loss/lm_weight caveats, right-padding value head, BT saturation);
+  learned router/planner, GNN/vision/planning world model, automatic continual
+  training of the own core and L4/L5 support remain unimplemented/research-only.
+  Computer control today is Playwright browser automation + read-only
+  `computer/inspect`; Horizon does not execute steps itself and no OS-level
+  mouse/keyboard/desktop-screenshot backend exists yet.
+- The remaining mutating routes still not routed through `InvocationService`
+  are workspace/session/approval/log UI control-plane writes (task/session
+  creation/rename/archive/retry, plan approval create/decide, log append) which
+  remain protected by the API-key middleware/local desktop boundary rather than
+  the invocation gate. Managed agent tasks (`POST /sessions/{id}/agent-tasks`,
+  `POST /tasks/{id}/cancel`) are now gated via `agent_task/submit|cancel`. Task
+  feedback (`POST /tasks/{id}/feedback`) is now gated via `task/feedback`
+  (`memory:write`, risk 2, optional idempotency). Replication peer/sync
+  mutations, HA mutations, integrations mutations, checkpoint restore,
+  development/teaching, settings env/backup/restore, providers, runtime config,
+  training, growth, learning-cycle and platform actions are gated. The legacy
+  `/settings/system|security|connectors` routes remain honest `501` no-ops.
+- Peer sync persistence/validation/gating is hardened, but there is still no
+  signed/authenticated peer transport or replay window: `/replication/sync/apply`
+  is currently operator-approval-gated via `replica/sync_apply`, so automated
+  cross-host live sync is not production-ready.
 - Orchestrator-mediated task execution has no idempotency key: the task path is
   protected by plan approval, recomputed effective risk and the leaf guard, not
   by the invocation ledger.

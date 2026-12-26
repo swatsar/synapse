@@ -52,17 +52,12 @@ def build(tmp_path, capabilities=("agent:invoke", "fs:read")):
 
 
 def client_for(monkeypatch, service):
-    monkeypatch.setattr(
-        "synapse.api.invocation_service.get_invocation_service", lambda: service
-    )
+    monkeypatch.setattr("synapse.api.invocation_service.get_invocation_service", lambda: service)
     return TestClient(app)
 
 
 def approve_pending(service, action_key):
-    rows = [
-        row for row in service.approvals.list("pending")
-        if row["action_key"] == action_key
-    ]
+    rows = [row for row in service.approvals.list("pending") if row["action_key"] == action_key]
     assert rows
     service.approvals.approve(rows[0]["id"])
     return rows[0]["id"]
@@ -71,9 +66,7 @@ def approve_pending(service, action_key):
 @pytest.fixture
 def adapter(monkeypatch):
     local = LocalAgentAdapter()
-    monkeypatch.setattr(
-        "synapse.api.platform_actions._get_agent_harness", lambda _agent_id: local
-    )
+    monkeypatch.setattr("synapse.api.platform_actions._get_agent_harness", lambda _agent_id: local)
     return local
 
 
@@ -135,9 +128,7 @@ def test_capability_escalation_through_delegation_is_denied(tmp_path, monkeypatc
     assert adapter.calls == []
 
 
-def test_unauthorized_agent_invocation_is_denied_before_the_adapter(
-    tmp_path, monkeypatch, adapter
-):
+def test_unauthorized_agent_invocation_is_denied_before_the_adapter(tmp_path, monkeypatch, adapter):
     service = build(tmp_path, capabilities=("fs:read",))
     client = client_for(monkeypatch, service)
     result = client.post(
@@ -149,13 +140,9 @@ def test_unauthorized_agent_invocation_is_denied_before_the_adapter(
     assert adapter.calls == []
 
 
-def test_unverified_external_result_is_not_reported_as_success(
-    tmp_path, monkeypatch
-):
+def test_unverified_external_result_is_not_reported_as_success(tmp_path, monkeypatch):
     unverified = LocalAgentAdapter(verified=False)
-    monkeypatch.setattr(
-        "synapse.api.platform_actions._get_agent_harness", lambda _a: unverified
-    )
+    monkeypatch.setattr("synapse.api.platform_actions._get_agent_harness", lambda _a: unverified)
     service = build(tmp_path)
     client = client_for(monkeypatch, service)
     body = {"task": "do something", "delegated_capabilities": ["fs:read"]}
@@ -172,9 +159,7 @@ def test_unverified_external_result_is_not_reported_as_success(
 
 def test_agent_invocation_timeout_is_honest(tmp_path, monkeypatch):
     slow = LocalAgentAdapter(delay=0.3)
-    monkeypatch.setattr(
-        "synapse.api.platform_actions._get_agent_harness", lambda _a: slow
-    )
+    monkeypatch.setattr("synapse.api.platform_actions._get_agent_harness", lambda _a: slow)
     service = build(tmp_path)
     client = client_for(monkeypatch, service)
     body = {"task": "slow", "timeout_seconds": 0.05, "delegated_capabilities": ["fs:read"]}
@@ -205,3 +190,43 @@ def test_connecting_an_agent_is_not_an_execution(tmp_path, monkeypatch, adapter)
     assert result.json()["connected"] is True
     assert result.json()["task_executed"] is False
     assert adapter.calls == []
+
+
+def test_real_cli_harness_receipt_verifies_agent_invocation(tmp_path, monkeypatch):
+    import json
+    import sys
+
+    from synapse.harnesses import ExternalCliHarness
+
+    class FixtureCliHarness(ExternalCliHarness):
+        name = "fixture"
+        command = sys.executable
+
+        def build_argv(self, prefix, request, workspace):
+            payload = json.dumps({"type": "result", "result": request.prompt})
+            return [*prefix, "-c", f"print({payload!r})"]
+
+    monkeypatch.setattr(
+        "synapse.api.platform_actions._get_agent_harness",
+        lambda _agent_id: FixtureCliHarness(enabled=True, timeout_seconds=5),
+    )
+    service = build(tmp_path)
+    client = client_for(monkeypatch, service)
+    body = {
+        "task": "real-cli-output",
+        "delegated_capabilities": ["fs:read"],
+        "idempotency_key": "real-cli-1",
+    }
+    assert client.post("/api/v1/integrations/agents/codex/run", json=body).status_code == 403
+    approval_id = approve_pending(service, "agent/invoke")
+    result = client.post(
+        "/api/v1/integrations/agents/codex/run",
+        json=body,
+        params={"approval_id": approval_id},
+    )
+    assert result.status_code == 200, result.text
+    payload = result.json()
+    assert payload["output"] == "real-cli-output"
+    assert payload["receipt"]["verified"] is True
+    assert payload["receipt"]["verified_scope"] == "execution_receipt"
+    assert payload["receipt"]["protocol_version"] == "1.0"

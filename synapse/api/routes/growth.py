@@ -12,8 +12,9 @@ import os
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 
+from synapse.api.gated_action import invoke_gated_action
 from synapse.api.invocation_service import get_invocation_service
 from synapse.core.invocation import (
     ApprovalReference,
@@ -303,6 +304,225 @@ async def growth_autonomy_self_study(
 ) -> dict[str, Any]:
     """Add grounded training experience from project documentation."""
     return await _gated_growth_invoke("autonomy_self_study", {"max_records": max_records})
+
+
+def _learning_workspace() -> Path:
+    service = get_invocation_service()
+    root = getattr(service, "workspace_root", None)
+    if root:
+        return Path(root).expanduser().resolve()
+    return _workspace()
+
+
+def _learning_idempotency_key(http_request: Request) -> str | None:
+    return http_request.headers.get("Idempotency-Key")
+
+
+def _live_experience_records(workspace: Path) -> list[Any]:
+    path = workspace / ".synapse" / "experience.sqlite3"
+    if not path.exists():
+        return []
+    from synapse.experience import ExperienceStore
+
+    store = ExperienceStore(path)
+    try:
+        return store.list_records(limit=10000)
+    finally:
+        store.close()
+
+
+@router.get("/learning")
+async def growth_learning_overview() -> dict[str, Any]:
+    """Comprehensive read-only growth scorecard across task experience."""
+    from synapse.experience import ExperienceStore
+    from synapse.growth import get_autonomy_loop, get_growth_network
+    from synapse.growth.learning_cycle import LearningCycle, summarize_experiences
+
+    workspace = _learning_workspace()
+    autonomy = get_autonomy_loop(workspace, growth_network=get_growth_network(workspace))
+    loop = LearningCycle(workspace)
+    experience = None
+    try:
+        exp_path = workspace / ".synapse" / "experience.sqlite3"
+        if exp_path.exists():
+            experience = ExperienceStore(exp_path)
+            payload = loop.overview(experience, autonomy=autonomy)
+        else:
+            payload = {
+                "learning": summarize_experiences([]),
+                "readiness": autonomy.training_readiness(),
+                "ledger": loop.ledger_snapshot(),
+                "trained_here": False,
+                "changes_weights_here": False,
+                "note": ("read-only overview; no verified experience has been stored yet"),
+            }
+    finally:
+        loop.close()
+        if experience is not None:
+            experience.close()
+    payload["self_development"] = _self_development()
+    try:
+        status = get_growth_network(workspace).status()
+        payload["growth_network"] = {
+            key: status.get(key)
+            for key in (
+                "status",
+                "events",
+                "nodes",
+                "edges",
+                "nodes_by_kind",
+                "myelinated_paths",
+                "consolidation_passes",
+            )
+        }
+    except Exception as exc:
+        payload["growth_network_error"] = str(exc)
+    payload["protocol_version"] = PROTOCOL_VERSION
+    return payload
+
+
+@router.get("/learning/examples")
+async def growth_learning_examples(
+    status: str | None = None,
+    origin: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Live classification of stored task experience by origin and status."""
+    from synapse.growth.learning_cycle import (
+        ORIGINS,
+        STATUSES,
+        aggregate_examples,
+    )
+
+    if status is not None and status not in STATUSES:
+        raise HTTPException(status_code=400, detail=f"unsupported status: {status}")
+    if origin is not None and origin not in ORIGINS:
+        raise HTTPException(status_code=400, detail=f"unsupported origin: {origin}")
+    workspace = _learning_workspace()
+    entries = list(aggregate_examples(_live_experience_records(workspace)).values())
+    if status is not None:
+        entries = [item for item in entries if item["status"] == status]
+    if origin is not None:
+        entries = [item for item in entries if origin in item["origins"]]
+    entries.sort(
+        key=lambda item: (
+            0 if item["status"] == "verified" else 1,
+            item["origin"],
+            item["example_key"],
+        )
+    )
+    total = len(entries)
+    page = entries[offset : offset + limit]
+    for item in page:
+        item.pop("sources", None)
+    return {
+        "examples": page,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(page) < total,
+        "note": (
+            "metadata only; raw training texts stay in the canonical "
+            "experience store and are not duplicated in this response"
+        ),
+        "protocol_version": PROTOCOL_VERSION,
+    }
+
+
+@router.get("/learning/curricula")
+async def growth_learning_curricula(
+    limit: int = Query(default=20, ge=1, le=100),
+) -> dict[str, Any]:
+    from synapse.growth.learning_cycle import LearningCycle
+
+    loop = LearningCycle(_learning_workspace())
+    try:
+        curricula = loop.list_curricula(limit=limit)
+    finally:
+        loop.close()
+    return {
+        "curricula": curricula,
+        "count": len(curricula),
+        "protocol_version": PROTOCOL_VERSION,
+    }
+
+
+@router.get("/learning/practice")
+async def growth_learning_practice_history(
+    limit: int = Query(default=20, ge=1, le=100),
+) -> dict[str, Any]:
+    from synapse.growth.learning_cycle import LearningCycle
+
+    loop = LearningCycle(_learning_workspace())
+    try:
+        practice = loop.list_practice(limit=limit)
+    finally:
+        loop.close()
+    return {
+        "practice": practice,
+        "count": len(practice),
+        "protocol_version": PROTOCOL_VERSION,
+    }
+
+
+@router.post("/learning/sync")
+async def growth_learning_sync(http_request: Request) -> dict[str, Any]:
+    return await invoke_gated_action(
+        "growth",
+        "learning_sync",
+        {},
+        idempotency_key=_learning_idempotency_key(http_request),
+    )
+
+
+@router.post("/learning/curriculum")
+async def growth_learning_curriculum(
+    http_request: Request,
+    max_items: int = Query(default=200, ge=1, le=500),
+) -> dict[str, Any]:
+    return await invoke_gated_action(
+        "growth",
+        "learning_curriculum",
+        {"max_items": max_items},
+        idempotency_key=_learning_idempotency_key(http_request),
+    )
+
+
+@router.post("/learning/practice")
+async def growth_learning_practice(
+    http_request: Request,
+    limit: int = Query(default=3, ge=1, le=10),
+    max_new_tokens: int = Query(default=256, ge=64, le=2048),
+    source_origin: str = Query(default="external_teacher"),
+    local_model: str | None = Query(default=None, max_length=200),
+) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "limit": limit,
+        "max_new_tokens": max_new_tokens,
+        "source_origin": source_origin,
+    }
+    if local_model:
+        params["local_model"] = local_model
+    return await invoke_gated_action(
+        "growth",
+        "learning_practice",
+        params,
+        idempotency_key=_learning_idempotency_key(http_request),
+    )
+
+
+@router.post("/learning/cycle")
+async def growth_learning_cycle(
+    http_request: Request,
+    max_items: int = Query(default=200, ge=1, le=500),
+) -> dict[str, Any]:
+    return await invoke_gated_action(
+        "growth",
+        "learning_cycle",
+        {"max_items": max_items},
+        idempotency_key=_learning_idempotency_key(http_request),
+    )
 
 
 __all__ = ["router"]

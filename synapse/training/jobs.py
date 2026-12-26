@@ -11,6 +11,8 @@ as ``interrupted`` instead of pretending to still work.
 """
 from __future__ import annotations
 
+PROTOCOL_VERSION = "1.0"
+
 import json
 import os
 import threading

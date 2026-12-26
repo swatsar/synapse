@@ -18,6 +18,7 @@
     selectedTaskId: null, filter: '', lastEventId: 0, filePath: null,
     folder: '', pollTimer: null, refreshTimer: null, submitting: false,
     authRequired: false, initPromise: null,
+    pendingAgentApproval: null,
   };
   const storedSession = sessionStorage.getItem('synapse-session');
   if (storedSession) state.sessionId = storedSession;
@@ -25,6 +26,26 @@
 
   function taskById(id) { return state.tasks.find(task => task.id === id); }
   function isActive(task) { return task && ['queued', 'running', 'cancelling'].includes(task.status); }
+
+  function freshAgentKey() {
+    return window.crypto?.randomUUID
+      ? window.crypto.randomUUID()
+      : `agent-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  }
+  function agentTaskKey() {
+    return state.pendingAgentApproval?.key || freshAgentKey();
+  }
+  function agentTaskUrl(sessionId, key, approvalId) {
+    const base = `/sessions/${encodeURIComponent(sessionId)}/agent-tasks?idempotency_key=${encodeURIComponent(key)}`;
+    return approvalId ? `${base}&approval_id=${encodeURIComponent(approvalId)}` : base;
+  }
+  function handleAgentApproval(error, key, body, sessionId) {
+    const detail = error?.detail;
+    if (error?.status !== 403 || detail?.status !== 'approval_required' || !detail?.approval_id) return false;
+    state.pendingAgentApproval = {key, approvalId: detail.approval_id, sessionId, body};
+    notify(`Требуется одобрение ${detail.approval_id}. Подтвердите его во вкладке Approvals и повторите действие.`, true);
+    return true;
+  }
 
   function setComposerState(text, kind) {
     const node = $('composer-state');
@@ -225,7 +246,7 @@
         stop.addEventListener('click', async () => {
           stop.disabled = true;
           try {
-            const record = await api(`/tasks/${encodeURIComponent(task.id)}/cancel`, {method: 'POST'});
+            const record = await api(`/tasks/${encodeURIComponent(task.id)}/cancel?idempotency_key=${encodeURIComponent(freshAgentKey())}`, {method: 'POST'});
             mergeTasks([record]);
             await loadSession();
           } catch (error) {
@@ -763,11 +784,23 @@
       }
     } catch (error) { notify(error instanceof SyntaxError ? 'Проверьте синтаксис JSON.' : error.message, true); return; }
     state.submitting = true; $('send-task').disabled = true; setSendBusy(true); setComposerState('Отправка задачи…', 'active');
+    let key = null;
     try {
       if (!state.sessionId) await createSession();
-      const task = await api(`/sessions/${encodeURIComponent(state.sessionId)}/${managedAgent ? 'agent-tasks' : 'tasks'}`, {
+      let approvalId = null;
+      if (managedAgent) {
+        key = agentTaskKey();
+        const pending = state.pendingAgentApproval;
+        if (pending && pending.sessionId === state.sessionId && JSON.stringify(pending.body) === JSON.stringify(managedAgent)) {
+          approvalId = pending.approvalId;
+        }
+      }
+      const task = await api(managedAgent
+        ? agentTaskUrl(state.sessionId, key, approvalId)
+        : `/sessions/${encodeURIComponent(state.sessionId)}/tasks`, {
         method: 'POST', body: JSON.stringify(managedAgent || {task: text, payload, session_id: state.sessionId}),
       });
+      state.pendingAgentApproval = null;
       if (state.session.title === 'Новая задача') {
         state.session = await api(`/sessions/${encodeURIComponent(state.sessionId)}`, {method: 'PATCH', body: JSON.stringify({title: text.slice(0, 80)})});
         $('session-title').textContent = state.session.title;
@@ -780,26 +813,48 @@
       renderAll(); showTab('run'); await loadSessions(); startPolling();
     } catch (error) {
       handleError(error);
-      if (!state.authRequired && !error.stale) setComposerState('Ошибка: задача не отправлена', 'error');
-      if (!$('task').value.trim() && text) { $('task').value = text; resizeComposer(); }
-      if (!error.stale) notify(error.message, true);
+      const approvalHandled = managedAgent && key
+        && handleAgentApproval(error, key, managedAgent, state.sessionId);
+      if (approvalHandled) {
+        setComposerState('Требуется одобрение задачи', 'active');
+      } else {
+        if (!state.authRequired && !error.stale) setComposerState('Ошибка: задача не отправлена', 'error');
+        if (!$('task').value.trim() && text) { $('task').value = text; resizeComposer(); }
+        if (!error.stale) notify(error.message, true);
+      }
     }
     finally { state.submitting = false; setSendBusy(false); refreshComposerEnabled(); $('task').focus(); }
   }
 
   async function retryTask(id) {
+    let key = null;
+    let body = null;
+    let sessionId = null;
     try {
       const previous = taskById(id);
       const payload = previous?.payload;
-      const task = payload?.managed_agent
-        ? await api(`/sessions/${encodeURIComponent(previous.session_id)}/agent-tasks`, {
-          method: 'POST', body: JSON.stringify({agent: payload.managed_agent, task: previous.task,
-            model: payload.model, acceptance_criteria: payload.acceptance_criteria, timeout_seconds: payload.timeout_seconds}),
-        })
-        : await api(`/tasks/${encodeURIComponent(id)}/retry`, {method: 'POST'});
+      let task;
+      if (payload?.managed_agent) {
+        key = freshAgentKey();
+        sessionId = previous.session_id;
+        body = {agent: payload.managed_agent, task: previous.task,
+          model: payload.model, acceptance_criteria: payload.acceptance_criteria, timeout_seconds: payload.timeout_seconds};
+        const pending = state.pendingAgentApproval;
+        const approvalId = pending && pending.sessionId === sessionId
+          && JSON.stringify(pending.body) === JSON.stringify(body) ? pending.approvalId : null;
+        task = await api(agentTaskUrl(sessionId, key, approvalId), {
+          method: 'POST', body: JSON.stringify(body),
+        });
+        state.pendingAgentApproval = null;
+      } else {
+        task = await api(`/tasks/${encodeURIComponent(id)}/retry`, {method: 'POST'});
+      }
       mergeTasks([task]); state.selectedTaskId = task.id;
       await loadSession(); showTab('run'); startPolling(); notify('Задача добавлена в очередь.');
-    } catch (error) { handleError(error); if (!error.stale) notify(error.message, true); }
+    } catch (error) {
+      handleError(error);
+      if (!(body && handleAgentApproval(error, key, body, sessionId)) && !error.stale) notify(error.message, true);
+    }
   }
 
   async function copyText(text) {

@@ -1,20 +1,20 @@
 """Operator-facing integration inventory and explicit control-plane updates."""
+
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from synapse.harnesses import ClaudeCodeHarness, CodexHarness, HarnessRequest
-from synapse.integrations.control_plane import get_control_plane
+from synapse.api.gated_action import invoke_gated_action
+from synapse.harnesses import ClaudeCodeHarness, CodexHarness
+from synapse.integrations.control_plane import _assert_non_secret, get_control_plane
 from synapse.integrations.external_agents import (
     detect_agents as detect_external_agents,
-    sync_agents_to_control_plane,
 )
-from synapse.integrations.opencode_bridge import opencode_status, reset_opencode_health
+from synapse.integrations.opencode_bridge import opencode_status
 from synapse.plugins import PluginLifecycle
 
 router = APIRouter()
@@ -66,7 +66,9 @@ async def integration_inventory() -> dict[str, Any]:
     plugins = control_plane.list_plugins()
     executor_config = control_plane.executor_config()
 
-    def executor_payload(executor_id: str, harness: Any, safe_mode: str, supports: list[str]) -> dict[str, Any]:
+    def executor_payload(
+        executor_id: str, harness: Any, safe_mode: str, supports: list[str]
+    ) -> dict[str, Any]:
         config = executor_config.get(executor_id, {})
         write_enabled = bool(config.get("write_enabled", False))
         return {
@@ -91,12 +93,27 @@ async def integration_inventory() -> dict[str, Any]:
         "plugins": {
             "status": "runtime_available",
             "configured_plugins": len(plugins),
-            "plugins": [{"id": item.id, "state": item.state.value, "error": item.error, "manifest": item.manifest.to_dict()} for item in plugins],
+            "plugins": [
+                {
+                    "id": item.id,
+                    "state": item.state.value,
+                    "error": item.error,
+                    "manifest": item.manifest.to_dict(),
+                }
+                for item in plugins
+            ],
             "note": "Manifest registration is separate from activation; lifecycle remains capability-gated.",
         },
         "executors": [
-            executor_payload("codex", CodexHarness(), "read-only", ["jsonl", "timeout", "process_cleanup"]),
-            executor_payload("claude_code", ClaudeCodeHarness(), "dontAsk + Read/Glob/Grep", ["stream-json", "timeout", "process_cleanup"]),
+            executor_payload(
+                "codex", CodexHarness(), "read-only", ["jsonl", "timeout", "process_cleanup"]
+            ),
+            executor_payload(
+                "claude_code",
+                ClaudeCodeHarness(),
+                "dontAsk + Read/Glob/Grep",
+                ["stream-json", "timeout", "process_cleanup"],
+            ),
         ],
         "opencode": opencode_payload,
         "protocol_version": "1.0",
@@ -105,45 +122,94 @@ async def integration_inventory() -> dict[str, Any]:
 
 @router.get("/mcp")
 async def list_mcp() -> dict[str, Any]:
-    return {"servers": [item.to_dict() for item in get_control_plane().list_mcp()], "protocol_version": "1.0"}
+    return {
+        "servers": [item.to_dict() for item in get_control_plane().list_mcp()],
+        "protocol_version": "1.0",
+    }
 
 
 @router.put("/mcp/{server_id}")
-async def upsert_mcp(server_id: str, data: McpUpdate) -> dict[str, Any]:
+async def upsert_mcp(
+    server_id: str,
+    data: McpUpdate,
+    http_request: Request,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
     if data.id != server_id:
         raise HTTPException(status_code=400, detail="server id does not match path")
+    payload = data.model_dump(exclude_none=True)
     try:
-        record = get_control_plane().upsert_mcp(data.model_dump(exclude_none=True))
-    except (TypeError, ValueError) as exc:
+        _assert_non_secret(payload)
+    except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return {"server": record.to_dict(), "protocol_version": "1.0"}
+    return await invoke_gated_action(
+        "integrations",
+        "upsert_mcp",
+        {"server_id": server_id, "payload": payload},
+        idempotency_key=http_request.headers.get("Idempotency-Key") or idempotency_key,
+        approval_id=approval_id,
+    )
 
 
 @router.delete("/mcp/{server_id}")
-async def delete_mcp(server_id: str) -> dict[str, Any]:
-    return {"deleted": get_control_plane().delete_mcp(server_id), "protocol_version": "1.0"}
+async def delete_mcp(
+    server_id: str,
+    http_request: Request,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    return await invoke_gated_action(
+        "integrations",
+        "delete_mcp",
+        {"server_id": server_id},
+        idempotency_key=http_request.headers.get("Idempotency-Key") or idempotency_key,
+    )
 
 
 @router.patch("/executors/{executor_id}")
-async def update_executor(executor_id: str, data: ExecutorUpdate) -> dict[str, Any]:
+async def update_executor(
+    executor_id: str,
+    data: ExecutorUpdate,
+    http_request: Request,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
     if executor_id not in {"codex", "claude_code"}:
         raise HTTPException(status_code=404, detail="executor not found")
-    try:
-        config = get_control_plane().update_executor(executor_id, **data.model_dump(exclude_none=True))
-    except ValueError as exc:
-        # Invalid argv is user input (mirrors the MCP update route). Only the
-        # control plane's validation raises ValueError; persistence failures
-        # (OSError, etc.) still propagate as server errors.
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return {"executor": executor_id, "config": config, "protocol_version": "1.0"}
+    changes = data.model_dump(exclude_none=True)
+    if data.command is not None and (
+        not data.command or not all(isinstance(item, str) and item.strip() for item in data.command)
+    ):
+        raise HTTPException(
+            status_code=422, detail="command must be a non-empty argv list of strings"
+        )
+    current = get_control_plane().executor_config().get(executor_id, {})
+    effective_write = bool(changes.get("write_enabled", current.get("write_enabled", False)))
+    action_name = "update_executor_write" if effective_write else "update_executor"
+    return await invoke_gated_action(
+        "integrations",
+        action_name,
+        {"executor_id": executor_id, "changes": changes},
+        idempotency_key=http_request.headers.get("Idempotency-Key") or idempotency_key,
+        approval_id=approval_id,
+    )
 
 
 @router.patch("/plugins/{plugin_id}")
-async def update_plugin_state(plugin_id: str, state: PluginLifecycle) -> dict[str, Any]:
-    record = get_control_plane().set_plugin_state(plugin_id, state)
-    if record is None:
-        raise HTTPException(status_code=404, detail="plugin not found")
-    return {"plugin": {"id": record.id, "state": record.state.value, "error": record.error}, "protocol_version": "1.0"}
+async def update_plugin_state(
+    plugin_id: str,
+    state: PluginLifecycle,
+    http_request: Request,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    return await invoke_gated_action(
+        "integrations",
+        "update_plugin_state",
+        {"plugin_id": plugin_id, "state": state.value},
+        idempotency_key=http_request.headers.get("Idempotency-Key") or idempotency_key,
+        approval_id=approval_id,
+    )
 
 
 @router.get("/agents")
@@ -158,17 +224,19 @@ async def list_agents() -> dict[str, Any]:
         ("claude_code", ClaudeCodeHarness(), ["stream-json", "timeout", "process_cleanup"]),
     ):
         persisted = config.get(executor_id, {})
-        agents.append({
-            "id": executor_id,
-            "configured": harness.enabled,
-            "enabled": bool(persisted.get("enabled", harness.enabled)),
-            "write_enabled": bool(persisted.get("write_enabled", False)),
-            "command": persisted.get("command"),
-            "resolved_executable": harness.executable,
-            "timeout_seconds": float(persisted.get("timeout_seconds", harness.timeout_seconds)),
-            "supports": supports,
-            "default_model": persisted.get("model"),
-        })
+        agents.append(
+            {
+                "id": executor_id,
+                "configured": harness.enabled,
+                "enabled": bool(persisted.get("enabled", harness.enabled)),
+                "write_enabled": bool(persisted.get("write_enabled", False)),
+                "command": persisted.get("command"),
+                "resolved_executable": harness.executable,
+                "timeout_seconds": float(persisted.get("timeout_seconds", harness.timeout_seconds)),
+                "supports": supports,
+                "default_model": persisted.get("model"),
+            }
+        )
     return {
         "agents": agents,
         "opencode": opencode,
@@ -230,12 +298,16 @@ async def _gate_invoke(service, action, params, *, key, approval_id=None, scope=
             detail.update(result.result or {})
         code = (
             403
-            if result.status
-            in (InvocationStatus.DENIED, InvocationStatus.APPROVAL_REQUIRED)
-            else 404 if result.status is InvocationStatus.NOT_FOUND
-            else 409 if result.status is InvocationStatus.CONFLICT
-            else 504 if result.status is InvocationStatus.TIMEOUT
-            else 502
+            if result.status in (InvocationStatus.DENIED, InvocationStatus.APPROVAL_REQUIRED)
+            else (
+                404
+                if result.status is InvocationStatus.NOT_FOUND
+                else (
+                    409
+                    if result.status is InvocationStatus.CONFLICT
+                    else 504 if result.status is InvocationStatus.TIMEOUT else 502
+                )
+            )
         )
         raise HTTPException(status_code=code, detail=detail)
     return {**(result.result or {}), "invocation_receipt": result.receipt}
@@ -279,9 +351,7 @@ async def run_agent(
     from datetime import UTC, datetime, timedelta
 
     service = _gate_service()
-    workspace_root = Path(
-        data.workspace_root or str(service.workspace_root)
-    ).expanduser().resolve()
+    workspace_root = Path(data.workspace_root or str(service.workspace_root)).expanduser().resolve()
     params = {
         "agent_id": agent_id,
         "task": data.task,
@@ -339,32 +409,36 @@ async def get_opencode_status_alt() -> dict[str, Any]:
 
 
 @router.post("/opencode/reset-quota")
-async def reset_opencode_quota() -> dict[str, Any]:
+async def reset_opencode_quota(http_request: Request) -> dict[str, Any]:
     """Clear the cached quota/error circuit so the next request retries."""
-    state = reset_opencode_health()
-    return {"reset": True, "quota": state, "protocol_version": "1.0"}
+    return await invoke_gated_action(
+        "integrations",
+        "reset_quota",
+        {},
+        idempotency_key=http_request.headers.get("Idempotency-Key"),
+    )
 
 
 @router.post("/velly/sync")
-async def sync_velly_agents() -> dict[str, Any]:
+async def sync_velly_agents(http_request: Request) -> dict[str, Any]:
     """Deprecated alias for OpenCode agent synchronization."""
-    synced = sync_agents_to_control_plane()
-    if not synced:
-        raise HTTPException(status_code=409, detail="no external agent CLIs were found on this machine")
-    return {
-        "synced": synced,
-        "deprecated": True,
-        "replacement": "opencode/sync",
-        "protocol_version": "1.0",
-    }
+    body = await invoke_gated_action(
+        "integrations",
+        "sync_agents",
+        {},
+        idempotency_key=http_request.headers.get("Idempotency-Key"),
+    )
+    return {**body, "deprecated": True, "replacement": "opencode/sync"}
 
 
 @router.post("/opencode/sync")
-async def sync_opencode_agents() -> dict[str, Any]:
-    synced = sync_agents_to_control_plane()
-    if not synced:
-        raise HTTPException(status_code=409, detail="no external agent CLIs were found on this machine")
-    return {"synced": synced, "protocol_version": "1.0"}
+async def sync_opencode_agents(http_request: Request) -> dict[str, Any]:
+    return await invoke_gated_action(
+        "integrations",
+        "sync_agents",
+        {},
+        idempotency_key=http_request.headers.get("Idempotency-Key"),
+    )
 
 
 __all__ = ["router"]

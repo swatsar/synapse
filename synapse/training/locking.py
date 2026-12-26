@@ -11,6 +11,8 @@ instead of queueing an unbounded number of expensive training jobs.
 """
 from __future__ import annotations
 
+PROTOCOL_VERSION = "1.0"
+
 import os
 import threading
 from pathlib import Path

@@ -260,4 +260,4 @@ MIT License — см. [LICENSE](LICENSE).
 
 ---
 
-**Версия:** 3.4.1 | **Protocol:** 1.0 | **Spec:** 3.1 | **Статус:** Production-Ready
+**Версия:** 3.4.1 | **Protocol:** 1.0 | **Spec:** 3.1 | **Статус:** Pre-production (см. `docs/production-readiness.md`)

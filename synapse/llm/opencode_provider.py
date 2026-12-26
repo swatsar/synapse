@@ -4,6 +4,7 @@ OpenCode's one-shot CLI returns assistant text using its built-in Build agent
 with tool use denied. Discovery and quota state live in
 ``synapse.integrations.opencode_bridge``.
 """
+
 from __future__ import annotations
 
 PROTOCOL_VERSION: str = "1.0"
@@ -90,7 +91,8 @@ _QUOTA_NOTICE_MAX_CHARS = 400
 def _strip_quota_notice_lines(content: str) -> str:
     """Drop quota boilerplate lines while keeping a real answer around them."""
     kept = [
-        line for line in content.splitlines()
+        line
+        for line in content.splitlines()
         if not any(marker in line.casefold() for marker in _QUOTA_NOTICE_MARKERS)
     ]
     stripped = "\n".join(kept).strip()
@@ -174,6 +176,64 @@ def _attach_windows_job(process: subprocess.Popen):
     return terminate
 
 
+_CREATE_SUSPENDED = 0x00000004
+_TH32CS_SNAPTHREAD = 0x00000004
+_THREAD_SUSPEND_RESUME = 0x0002
+
+
+def _resume_windows_process(process: subprocess.Popen) -> None:
+    """Resume every thread of a process created with CREATE_SUSPENDED."""
+    from ctypes import wintypes
+
+    class THREADENTRY32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ThreadID", wintypes.DWORD),
+            ("th32OwnerProcessID", wintypes.DWORD),
+            ("tpBasePri", wintypes.LONG),
+            ("tpDeltaPri", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(THREADENTRY32)]
+    kernel.Thread32First.restype = wintypes.BOOL
+    kernel.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(THREADENTRY32)]
+    kernel.Thread32Next.restype = wintypes.BOOL
+    kernel.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenThread.restype = wintypes.HANDLE
+    kernel.ResumeThread.argtypes = [wintypes.HANDLE]
+    kernel.ResumeThread.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    snapshot = kernel.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
+    if not snapshot:
+        raise ctypes.WinError(ctypes.get_last_error())
+    resumed = 0
+    try:
+        entry = THREADENTRY32()
+        entry.dwSize = ctypes.sizeof(THREADENTRY32)
+        ok = kernel.Thread32First(snapshot, ctypes.byref(entry))
+        while ok:
+            if entry.th32OwnerProcessID == process.pid:
+                thread = kernel.OpenThread(_THREAD_SUSPEND_RESUME, False, entry.th32ThreadID)
+                if thread:
+                    try:
+                        if kernel.ResumeThread(thread) == 0xFFFFFFFF:
+                            raise ctypes.WinError(ctypes.get_last_error())
+                        resumed += 1
+                    finally:
+                        kernel.CloseHandle(thread)
+            ok = kernel.Thread32Next(snapshot, ctypes.byref(entry))
+    finally:
+        kernel.CloseHandle(snapshot)
+    if resumed == 0:
+        raise OSError("no suspended thread found for process")
+
+
 def _terminate_group(pid: int) -> None:
     try:
         os.killpg(pid, signal.SIGKILL)
@@ -181,15 +241,43 @@ def _terminate_group(pid: int) -> None:
         pass
 
 
-async def _run_cancellable(args: list[str], timeout: float, **options: Any) -> subprocess.CompletedProcess:
-    """Wait for the owned standalone process tree to stop before returning."""
+async def _run_cancellable(
+    args: list[str], timeout: float, **options: Any
+) -> subprocess.CompletedProcess:
+    """Wait for the owned standalone process tree to stop before returning.
+
+    On Windows the child is started suspended, attached to a job object and
+    only then resumed.  Creating it running first left a race where the child
+    could spawn a grandchild before job attachment; that grandchild survived
+    termination and kept the inherited stdout/stderr pipes open, causing
+    load-dependent hangs in cancellation tests.
+    """
+    windows = os.name == "nt"
+    popen_options = dict(options)
+    if windows:
+        popen_options["creationflags"] = (
+            int(popen_options.get("creationflags", getattr(subprocess, "CREATE_NO_WINDOW", 0)) or 0)
+            | _CREATE_SUSPENDED
+        )
     with subprocess.Popen(
-        args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        start_new_session=(os.name != "nt"), **options,
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=not windows,
+        **popen_options,
     ) as process:
         try:
-            cleanup = _attach_windows_job(process) if os.name == "nt" else lambda: _terminate_group(process.pid)
+            cleanup = (
+                _attach_windows_job(process) if windows else lambda: _terminate_group(process.pid)
+            )
+            if windows:
+                _resume_windows_process(process)
         except OSError:
+            try:
+                cleanup()  # type: ignore[possibly-undefined]
+            except (OSError, UnboundLocalError):
+                pass
             process.kill()
             await asyncio.to_thread(process.communicate)
             raise
@@ -214,17 +302,28 @@ class OpenCodeCLIProvider:
         self.timeout = float(timeout or os.getenv("SYNAPSE_OPENCODE_TIMEOUT", DEFAULT_TIMEOUT))
 
     async def generate(
-        self, prompt: str, *, selected_by_user: bool = False, cancellable: bool = False, **kwargs: Any,
+        self,
+        prompt: str,
+        *,
+        selected_by_user: bool = False,
+        cancellable: bool = False,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         if local_only_enabled() and not (
             selected_by_user and selected_opencode_enabled() and self.model.startswith("opencode/")
         ):
-            raise RuntimeError("OpenCode can only be used for a model explicitly selected by the user")
+            raise RuntimeError(
+                "OpenCode can only be used for a model explicitly selected by the user"
+            )
         if is_opencode_quota_exhausted(self.model):
             state = quota_status(self.model)
             raise OpenCodeQuotaExceeded(
                 "OpenCode free usage limit is exhausted"
-                + (f" (retry in {state['retry_after_seconds']}s)" if state["retry_after_seconds"] else "")
+                + (
+                    f" (retry in {state['retry_after_seconds']}s)"
+                    if state["retry_after_seconds"]
+                    else ""
+                )
                 + ". Subscribe to OpenCode Go, configure another provider, or use the local model.",
                 retry_after_seconds=state["retry_after_seconds"],
             )
@@ -236,15 +335,19 @@ class OpenCodeCLIProvider:
             raise RuntimeError(message)
 
         if selected_by_user:
-            models = await asyncio.to_thread(list_opencode_models) if cancellable else list_opencode_models()
+            models = (
+                await asyncio.to_thread(list_opencode_models)
+                if cancellable
+                else list_opencode_models()
+            )
             if self.model not in models:
-                raise RuntimeError(f"The selected OpenCode model is absent from the catalog: {self.model}")
+                raise RuntimeError(
+                    f"The selected OpenCode model is absent from the catalog: {self.model}"
+                )
 
         env = opencode_child_environment()
         env["NO_COLOR"] = "1"
-        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
-            _merge_config_content(), ensure_ascii=False
-        )
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(_merge_config_content(), ensure_ascii=False)
         workdir = tempfile.mkdtemp(prefix="synapse-opencode-")
         args = [
             str(cli),
@@ -276,7 +379,11 @@ class OpenCodeCLIProvider:
                 completed = await _run_cancellable(args, self.timeout, **options)
             else:
                 completed = await asyncio.to_thread(
-                    subprocess.run, args, capture_output=True, timeout=self.timeout, **options,
+                    subprocess.run,
+                    args,
+                    capture_output=True,
+                    timeout=self.timeout,
+                    **options,
                 )
         except subprocess.TimeoutExpired as exc:
             message = f"OpenCode did not answer within {self.timeout:g}s for {self.model}"
@@ -296,8 +403,11 @@ class OpenCodeCLIProvider:
             if kind == "quota":
                 state = quota_status(self.model)
                 raise OpenCodeQuotaExceeded(
-                    f"{error} (retry in {state['retry_after_seconds']}s)"
-                    if state["retry_after_seconds"] else str(error),
+                    (
+                        f"{error} (retry in {state['retry_after_seconds']}s)"
+                        if state["retry_after_seconds"]
+                        else str(error)
+                    ),
                     retry_after_seconds=state["retry_after_seconds"],
                 )
             # An error event means the run failed even if some text was
@@ -312,7 +422,11 @@ class OpenCodeCLIProvider:
             state = quota_status(self.model)
             raise OpenCodeQuotaExceeded(
                 "OpenCode free usage limit is exhausted"
-                + (f" (retry in {state['retry_after_seconds']}s)" if state["retry_after_seconds"] else "")
+                + (
+                    f" (retry in {state['retry_after_seconds']}s)"
+                    if state["retry_after_seconds"]
+                    else ""
+                )
                 + ". Subscribe to OpenCode Go, configure another provider, or use the local model.",
                 retry_after_seconds=state["retry_after_seconds"],
             )

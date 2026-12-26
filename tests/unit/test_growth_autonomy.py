@@ -1,4 +1,5 @@
 """Tests for the autonomous self-development cadence."""
+
 from __future__ import annotations
 
 import asyncio
@@ -11,6 +12,119 @@ def test_autonomy_loop_is_disabled_under_pytest(tmp_path):
     """Automatic weight training must never run during the test suite."""
     loop = AutonomyLoop(tmp_path, growth_network=GrowthNetwork(":memory:"))
     assert loop.auto_train_enabled is False
+    assert loop.learning_cycle_enabled is False
+    assert loop.local_practice_enabled is False
+
+
+def _verified_experience(workspace, *, index: int = 1, provider: str = "opencode"):
+    from synapse.experience import ExperienceRecord
+
+    answer = f"Teacher answer number {index} about boundaries."
+    return ExperienceRecord(
+        task_id=f"task-learning-{index}",
+        run_id=f"run-learning-{index}",
+        objective=f"Explain module boundaries {index}",
+        provider=provider,
+        model="opencode/teacher",
+        execution_success=True,
+        verifier_passed=True,
+        verifier_status="passed",
+        eligibility="eligible",
+        inputs={"acceptance_criteria": ["output_contains:Teacher answer"]},
+        acceptance_criteria=["output_contains:Teacher answer"],
+        feedback={
+            "training_text": (f"User: Explain module boundaries {index}\n" f"Assistant: {answer}")
+        },
+        provenance={"source": "http_task"},
+    )
+
+
+def test_autonomy_tick_runs_learning_cycle_for_new_verified_experience(tmp_path):
+    from synapse.experience import ExperienceStore
+    from synapse.growth.learning_cycle import LearningCycle
+
+    workspace = tmp_path
+    network = GrowthNetwork(workspace / "growth.sqlite3")
+    store = ExperienceStore(workspace / ".synapse" / "experience.sqlite3")
+    store.append(_verified_experience(workspace, index=1))
+    loop = AutonomyLoop(workspace, growth_network=network, interval_seconds=60)
+    loop.auto_train_enabled = False
+    loop.self_study_enabled = False
+    loop.learning_cycle_enabled = True
+    loop.learning_cycle_cooldown = 3600.0
+    loop.local_practice_enabled = False
+
+    result = asyncio.run(loop.tick())
+    cycle = result["learning_cycle"]
+    assert cycle["items"] == 1
+    assert cycle["by_origin"]["external_teacher"] == 1
+    assert cycle["trained"] is False
+    assert cycle["changes_weights"] is False
+    assert loop.state["last_learning_cycle_result"]["items"] == 1
+    assert "learning_cycle_enabled" in loop.status()
+
+    again = asyncio.run(loop.tick())
+    assert "learning_cycle" not in again
+
+    store.append(_verified_experience(workspace, index=2))
+    third = asyncio.run(loop.tick())
+    assert third["learning_cycle"]["items"] == 2
+    ledger = LearningCycle(workspace)
+    try:
+        assert len(ledger.list_cycles()) == 2
+    finally:
+        ledger.close()
+        store.close()
+
+
+def test_autonomy_tick_schedules_bounded_local_practice(tmp_path, monkeypatch):
+    from synapse.experience import ExperienceStore
+    from synapse.growth.learning_cycle import LearningCycle
+
+    workspace = tmp_path
+    network = GrowthNetwork(workspace / "growth.sqlite3")
+    store = ExperienceStore(workspace / ".synapse" / "experience.sqlite3")
+    store.append(_verified_experience(workspace, index=1))
+
+    async def stub_local(prompt: str, max_new_tokens: int) -> str:
+        assert max_new_tokens == 128
+        return "Teacher answer number 1 about boundaries."
+
+    monkeypatch.setattr(
+        "synapse.growth.learning_cycle.resolve_local_model",
+        lambda preferred_id=None: ("local/stub", stub_local, None),
+    )
+    loop = AutonomyLoop(workspace, growth_network=network, interval_seconds=60)
+    loop.auto_train_enabled = False
+    loop.self_study_enabled = False
+    loop.learning_cycle_enabled = True
+    loop.learning_cycle_cooldown = 3600.0
+    loop.local_practice_enabled = True
+    loop.local_practice_cooldown = 3600.0
+    loop.local_practice_limit = 1
+    loop.local_practice_max_tokens = 128
+
+    result = asyncio.run(loop.tick())
+    practice = result["learning_cycle"]["practice"]
+    assert practice["status"] == "completed"
+    assert practice["attempted"] == 1
+    assert practice["criteria_passed"] == 1
+    assert practice["changes_weights"] is False
+    assert loop.state["last_local_practice_result"]["completed"] == 1
+
+    store.append(_verified_experience(workspace, index=2))
+    second = asyncio.run(loop.tick())
+    assert second["learning_cycle"]["items"] == 2
+    assert second["learning_cycle"]["practice"] is None
+
+    ledger = LearningCycle(workspace)
+    try:
+        rows = ledger.list_practice()
+        assert len(rows) == 1
+        assert rows[0]["verification_status"] == "passed"
+    finally:
+        ledger.close()
+        store.close()
 
 
 def test_autonomy_tick_consolidates_after_threshold(tmp_path):
@@ -107,20 +221,20 @@ def test_training_readiness_reports_gates_and_unlocks(tmp_path):
     (tmp_path / ".synapse").mkdir()
     store = ExperienceStore(tmp_path / ".synapse" / "experience.sqlite3")
     for index in range(2):
-        store.append(ExperienceRecord(
-            task_id=f"task-ready-{index}",
-            run_id=f"run-ready-{index}",
-            executor="fixture",
-            execution_success=True,
-            verifier_passed=True,
-            verifier_status="passed",
-            eligibility="eligible",
-        ))
+        store.append(
+            ExperienceRecord(
+                task_id=f"task-ready-{index}",
+                run_id=f"run-ready-{index}",
+                executor="fixture",
+                execution_success=True,
+                verifier_passed=True,
+                verifier_status="passed",
+                eligibility="eligible",
+            )
+        )
     store.close()
 
-    loop = AutonomyLoop(
-        tmp_path, growth_network=GrowthNetwork(tmp_path / "growth.sqlite3")
-    )
+    loop = AutonomyLoop(tmp_path, growth_network=GrowthNetwork(tmp_path / "growth.sqlite3"))
 
     readiness = loop.training_readiness()
     assert readiness["verified_records"] == 2
@@ -153,21 +267,21 @@ def test_training_readiness_counts_distinct_training_texts(tmp_path):
     store = ExperienceStore(tmp_path / ".synapse" / "experience.sqlite3")
     text = "User: What is a list?\nAssistant: An ordered collection."
     for index in range(3):
-        store.append(ExperienceRecord(
-            task_id=f"task-distinct-{index}",
-            run_id=f"run-distinct-{index}",
-            executor="fixture",
-            execution_success=True,
-            verifier_passed=True,
-            verifier_status="passed",
-            eligibility="eligible",
-            feedback={"training_text": text},
-        ))
+        store.append(
+            ExperienceRecord(
+                task_id=f"task-distinct-{index}",
+                run_id=f"run-distinct-{index}",
+                executor="fixture",
+                execution_success=True,
+                verifier_passed=True,
+                verifier_status="passed",
+                eligibility="eligible",
+                feedback={"training_text": text},
+            )
+        )
     store.close()
 
-    loop = AutonomyLoop(
-        tmp_path, growth_network=GrowthNetwork(tmp_path / "growth.sqlite3")
-    )
+    loop = AutonomyLoop(tmp_path, growth_network=GrowthNetwork(tmp_path / "growth.sqlite3"))
     loop.auto_train_enabled = True
     loop.min_records = 2
     loop.min_new_records = 1
@@ -185,20 +299,20 @@ def test_training_readiness_reports_cross_process_lock(tmp_path):
 
     (tmp_path / ".synapse").mkdir()
     store = ExperienceStore(tmp_path / ".synapse" / "experience.sqlite3")
-    store.append(ExperienceRecord(
-        task_id="task-lock-ready",
-        run_id="run-lock-ready",
-        executor="fixture",
-        execution_success=True,
-        verifier_passed=True,
-        verifier_status="passed",
-        eligibility="eligible",
-    ))
+    store.append(
+        ExperienceRecord(
+            task_id="task-lock-ready",
+            run_id="run-lock-ready",
+            executor="fixture",
+            execution_success=True,
+            verifier_passed=True,
+            verifier_status="passed",
+            eligibility="eligible",
+        )
+    )
     store.close()
 
-    loop = AutonomyLoop(
-        tmp_path, growth_network=GrowthNetwork(tmp_path / "growth.sqlite3")
-    )
+    loop = AutonomyLoop(tmp_path, growth_network=GrowthNetwork(tmp_path / "growth.sqlite3"))
     loop.auto_train_enabled = True
     loop.min_records = 1
     loop.min_new_records = 1
@@ -249,12 +363,8 @@ def test_autonomy_loop_process_ownership_is_exclusive(tmp_path):
 
 def test_training_lock_serializes_runs_across_processes(tmp_path):
     """Automatic ticks in one process and manual runs in another never overlap."""
-    first = AutonomyLoop(
-        tmp_path, growth_network=GrowthNetwork(tmp_path / "growth-one.sqlite3")
-    )
-    second = AutonomyLoop(
-        tmp_path, growth_network=GrowthNetwork(tmp_path / "growth-two.sqlite3")
-    )
+    first = AutonomyLoop(tmp_path, growth_network=GrowthNetwork(tmp_path / "growth-one.sqlite3"))
+    second = AutonomyLoop(tmp_path, growth_network=GrowthNetwork(tmp_path / "growth-two.sqlite3"))
     assert first._acquire_training_lock() is True
     try:
         result = asyncio.run(second._maybe_train(force=True))
@@ -295,14 +405,16 @@ def test_training_lock_blocks_a_real_second_process(tmp_path):
         "print(TrainingLock(sys.argv[1]).acquire())\n"
     )
     env = dict(os.environ)
-    env["PYTHONPATH"] = (
-        str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
-    ).rstrip(os.pathsep)
+    env["PYTHONPATH"] = (str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")).rstrip(os.pathsep)
 
     def child_acquire() -> str:
         completed = subprocess.run(
             [sys.executable, "-c", child_code, str(lock_path)],
-            cwd=repo_root, env=env, capture_output=True, text=True, timeout=60,
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
         )
         assert completed.returncode == 0, completed.stderr
         return completed.stdout.strip()
@@ -326,12 +438,8 @@ def test_manual_training_is_allowed_on_a_follower_process(tmp_path, monkeypatch)
     (tmp_path / ".synapse").mkdir()
     ExperienceStore(tmp_path / ".synapse" / "experience.sqlite3").close()
 
-    owner = AutonomyLoop(
-        tmp_path, growth_network=GrowthNetwork(tmp_path / "growth-one.sqlite3")
-    )
-    follower = AutonomyLoop(
-        tmp_path, growth_network=GrowthNetwork(tmp_path / "growth-two.sqlite3")
-    )
+    owner = AutonomyLoop(tmp_path, growth_network=GrowthNetwork(tmp_path / "growth-one.sqlite3"))
+    follower = AutonomyLoop(tmp_path, growth_network=GrowthNetwork(tmp_path / "growth-two.sqlite3"))
     follower.auto_train_enabled = True
     follower.state["last_train_attempt"] = time.time()
 
@@ -365,22 +473,22 @@ def test_owner_save_preserves_newer_manual_training_evidence(tmp_path):
     """A follower's completed run must not be overwritten by the owner's snapshot."""
     import json
 
-    owner = AutonomyLoop(
-        tmp_path, growth_network=GrowthNetwork(tmp_path / "growth.sqlite3")
-    )
+    owner = AutonomyLoop(tmp_path, growth_network=GrowthNetwork(tmp_path / "growth.sqlite3"))
     owner.state["last_train_attempt"] = 100.0
     owner.state["last_train_status"] = "skipped"
     owner._save_state()
 
     path = tmp_path / ".synapse" / "autonomy_state.json"
     persisted = json.loads(path.read_text(encoding="utf-8"))
-    persisted.update({
-        "last_train_attempt": 200.0,
-        "last_train_at": "2026-11-11T00:00:00+00:00",
-        "last_train_status": "completed",
-        "last_train_verified_records": 55,
-        "last_train_result": {"status": "completed", "adapter_path": "a"},
-    })
+    persisted.update(
+        {
+            "last_train_attempt": 200.0,
+            "last_train_at": "2026-11-11T00:00:00+00:00",
+            "last_train_status": "completed",
+            "last_train_verified_records": 55,
+            "last_train_result": {"status": "completed", "adapter_path": "a"},
+        }
+    )
     path.write_text(json.dumps(persisted), encoding="utf-8")
 
     owner._save_state()

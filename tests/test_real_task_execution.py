@@ -139,13 +139,27 @@ def test_dashboard_static_resources_and_real_backup(configured_app):
 
     created = client.post("/api/v1/settings/backup")
     assert created.status_code == 200, created.text
+    assert created.json()["invocation_receipt"]["action_name"] == "backup"
     backup_id = created.json()["backup_id"]
     backup_file = root / "backups" / f"{backup_id}.sqlite3"
     assert backup_file.stat().st_size > 0
     with sqlite3.connect(backup_file) as connection:
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"short_term", "long_term", "episodic"} <= tables
-    assert client.post(f"/api/v1/settings/restore/{backup_id}").status_code == 501
+    pending = client.post(f"/api/v1/settings/restore/{backup_id}")
+    assert pending.status_code == 403
+    detail = pending.json()["detail"]
+    assert detail["status"] == "approval_required"
+    assert client.post(f"/api/v1/platform/approvals/{detail['approval_id']}/approve").status_code == 200
+    restored = client.post(
+        f"/api/v1/settings/restore/{backup_id}",
+        params={"approval_id": detail["approval_id"]},
+        headers={"Idempotency-Key": f"restore-{backup_id}"},
+    )
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["status"] == "pending_offline"
+    marker = root / "workspace" / ".synapse" / "restore_pending" / f"{backup_id}.json"
+    assert marker.is_file()
 
 
 def test_agents_report_embedded_components(configured_app):

@@ -214,3 +214,22 @@ def test_trainer_evidence_is_serializable(tmp_path):
     assert result.status in {"blocked", "failed"}
     assert "run_id" in result.to_dict()
     experiences.close()
+
+
+def test_continued_training_requires_existing_init_adapter(tmp_path):
+    """A sequential arm must fail closed when its parent adapter is missing."""
+    from types import SimpleNamespace
+
+    base = tmp_path / "frozen-base"
+    base.mkdir()
+    result = train_lora(
+        experience_store=None,
+        snapshot=SimpleNamespace(snapshot_id="snapshot", manifest_hash="manifest"),
+        base_model=base,
+        output_dir=tmp_path / "candidate",
+        init_adapter_path=tmp_path / "missing-parent",
+        require_gpu=False,
+    )
+    assert result.status == "blocked"
+    assert "init_adapter_not_found" in result.blockers
+    assert result.adapter_path is None
