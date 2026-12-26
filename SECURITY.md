@@ -59,22 +59,25 @@
 
 ## Реализованные меры защиты
 
+> **Проверка по коду (2026-12-02).** Матрица контролей и известных ограничений:
+> [docs/architecture/security-controls.md](docs/architecture/security-controls.md).
+> Это inventory, а не пентест и не подтверждение соответствия.
+
 ### Аутентификация
-- `X-API-Key` header + query param для REST
-- WebSocket token через query param
+- `X-API-Key` header для REST; WebSocket token через query param
 - Если `SYNAPSE_API_KEY` не задан — dev-режим без auth
-- Все эндпоинты кроме `/health` требуют аутентификации
+- При заданном ключе защищены `/api/*`, `/task*`, `/checkpoint*`, `/rollback*`; `/health`, UI, `/docs` и `/openapi.json` публичны
 
 ### Авторизация (Capability-Based)
 - CapabilityScope enum: `FILESYSTEM_READ`, `FILESYSTEM_WRITE`, `NETWORK_HTTP`, `PROCESS_SPAWN`, `DEVICE_IOT`, `SYSTEM_INFO`
 - Wildcard scope (`fs:read:/workspace/**`)
 - TTL на токены (`expires_in_hours`)
-- `CapabilityManager.check_capabilities()` перед каждым действием
+- `CapabilityManager.check_capabilities()` при проверке плана; per-skill проверки через registry/ExecutionGuard
 
 ### Изоляция выполнения
-- `sandbox` для unverified skills (нет сети, файлов, процессов)
+- `sandbox` для unverified skills (Python-level блокировка сети; файловая система/процессы не изолированы на уровне ОС — см. матрицу)
 - `subprocess` для trusted/verified/human-approved skills
-- `container` для risk_level ≥ 3 (любой trust level)
+- `container` для risk_level ≥ 3 (любой trust level; при отсутствии Docker — fallback на `subprocess`, см. матрицу)
 - `ResourceLimits`: cpu_seconds, memory_mb, disk_mb, network_kb
 
 ### Human-in-the-Loop
@@ -83,9 +86,9 @@
 - Блокировка выполнения до получения ответа
 
 ### Audit Trail
-- `AuditMechanism.emit_event()` для каждого capability check
+- `AuditMechanism.emit_event()` / `audit()` для capability и execution событий (in-memory, не WORM — см. матрицу)
 - TraceClient с span hierarchy и sensitive data filtering
-- Структурированные логи через `structlog`
+- Логи через stdlib `logging` (`structlog` в коде не используется)
 - Prometheus метрики
 
 ### Защита секретов

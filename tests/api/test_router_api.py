@@ -11,8 +11,12 @@ PROTOCOL_VERSION = "1.0"
 
 
 @pytest.fixture
-def client():
+def client(tmp_path, monkeypatch):
+    # Keep the router API tests hermetic: without an isolated workspace the
+    # persisted mycelial route history can change the baseline route decision.
+    monkeypatch.setenv("SYNAPSE_WORKSPACE_ROOT", str(tmp_path))
     from synapse.api.app import app
+
     with TestClient(app) as c:
         yield c
 
@@ -53,7 +57,9 @@ def test_router_stats_endpoint(client):
 def test_router_route_coding_task(client):
     response = client.post(
         "/api/v1/router/route",
-        json={"task": "def solve_matrix(a, b):\n    import numpy as np\n    return np.linalg.solve(a, b)"},
+        json={
+            "task": "def solve_matrix(a, b):\n    import numpy as np\n    return np.linalg.solve(a, b)"
+        },
     )
     assert response.status_code == 200
     data = response.json()
@@ -108,7 +114,29 @@ def test_router_route_explicit_override(client):
     assert decision["provider"] == "openai"
 
 
-def test_router_execute_endpoint(client):
+def test_router_execute_endpoint(client, monkeypatch):
+    # Controlled local adapter: no external provider key or network is needed.
+    # The invocation gate, manifest and capability checks stay real.
+    class LocalAdapter:
+        def route(self, *_args, **_kwargs):
+            from types import SimpleNamespace
+
+            return SimpleNamespace(cost_tier=SimpleNamespace(value="free"), to_dict=lambda: {})
+
+        async def execute(self, **_kwargs):
+            return {
+                "success": True,
+                "content": "local answer",
+                "model_used": "llama3.2",
+                "provider_used": "ollama",
+                "route_decision": {"model": "llama3.2"},
+                "usage": {},
+                "attempts": [],
+                "protocol_version": "1.0",
+            }
+
+    service = client.app.state.container.invocation_service
+    monkeypatch.setattr(service, "omnirouter", LocalAdapter())
     response = client.post(
         "/api/v1/router/execute",
         json={"task": "Quick status test query"},
@@ -144,6 +172,7 @@ def test_session_task_records_router_event(client):
     assert task_res.status_code == 202
 
     import time
+
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
         events_res = client.get(f"/api/v1/sessions/{session_id}/events")

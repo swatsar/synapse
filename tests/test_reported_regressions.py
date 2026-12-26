@@ -386,6 +386,16 @@ def test_opencode_quota_is_cached_and_resettable(monkeypatch, tmp_path):
 
     monkeypatch.setenv("SYNAPSE_OPENCODE_HEALTH_FILE", str(tmp_path / "health.json"))
     monkeypatch.setenv("SYNAPSE_OPENCODE_QUOTA_COOLDOWN", "120")
+    # A clean home has no OpenCode on PATH, so make discovery deterministic:
+    # pin the CLI path and its catalog instead of depending on a real install.
+    fake_cli = tmp_path / "opencode.exe"
+    fake_cli.write_bytes(b"")
+    monkeypatch.setattr(opencode_bridge, "find_opencode_cli", lambda *a, **k: fake_cli)
+    monkeypatch.setattr(
+        opencode_bridge,
+        "list_opencode_models",
+        lambda *a, **k: ["opencode/test-free"],
+    )
     opencode_bridge.reset_opencode_health()
     try:
         kind = opencode_bridge.record_opencode_failure(
@@ -401,7 +411,7 @@ def test_opencode_quota_is_cached_and_resettable(monkeypatch, tmp_path):
     finally:
         opencode_bridge.reset_opencode_health()
     assert opencode_bridge.is_opencode_quota_exhausted() is False
-    assert opencode_bridge.opencode_status()["status"] in {"ready", "degraded", "not_found"}
+    assert opencode_bridge.opencode_status()["status"] == "ready"
 
 
 def test_find_opencode_cli_discovers_standalone_install(monkeypatch, tmp_path):

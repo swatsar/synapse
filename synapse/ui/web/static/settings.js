@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-  const {api, element: el, clear, notify, json, date} = window.synapse;
+  const {api, element: el, clear, notify, json, date, openConnection} = window.synapse;
   const $ = id => document.getElementById(id);
 
   const RISK_HELP = {
@@ -48,6 +48,18 @@
     'telegram.enabled': 'Telegram включён',
     'telegram.token_configured': 'Токен Telegram задан',
   };
+  // Kept in one table so the notice can be translated without touching logic.
+  const MESSAGES = {
+    rateLimitedTitle: 'Слишком много запросов (HTTP 429)',
+    rateLimitedBody: 'Подождите около минуты и повторите действие вручную.',
+    rateLimitedWait: seconds => `Повторите примерно через ${seconds} с — до этого раздел не отправляет запросы.`,
+  };
+  // The 60/min API budget is shared by every panel, so a 429 is not a reason
+  // to retry immediately. Each affected section gets its own Retry-After
+  // window; automatic refresh/scroll triggers skip it until the window ends.
+  const RETRY_AFTER_FALLBACK_MS = 60000;
+  const RETRY_AFTER_MAX_MS = 15 * 60000;
+  const throttledUntil = new Map();
 
   let baseline = {};
   let revision = null;
@@ -220,21 +232,35 @@
     notify('Несохранённые изменения отменены.');
   });
 
+  // Once a person opens the key card from the status panel it stays open: the
+  // initial /runtime-info request may still fail in the background afterwards.
+  let apiAuthCardRevealed = false;
+
+  function revealApiAuthCard() {
+    const card = $('api-auth-card');
+    if (!card) return;
+    apiAuthCardRevealed = true;
+    card.hidden = false;
+    openConnection();
+  }
+
   async function loadApiAuthInfo() {
     const card = $('api-auth-card');
     const help = $('api-auth-help');
     if (!card || !help) return;
     try {
       const info = await api('/runtime-info');
-      card.hidden = !info.api_auth_required;
+      card.hidden = apiAuthCardRevealed ? false : !info.api_auth_required;
       help.textContent = info.api_auth_description;
     } catch (_) {
-      card.hidden = true;
+      if (!apiAuthCardRevealed) card.hidden = true;
     }
   }
 
   async function loadBackups() {
-    const root = $('backups');
+    // The inner list container has its own id: getElementById('backups') would
+    // return the enclosing <section> and clear() would wipe its heading/buttons.
+    const root = $('backups-list');
     const counter = $('backups-count');
     if (!root) return;
     try {
@@ -270,12 +296,14 @@
         root.append(details);
       }
     } catch (error) {
+      noteRateLimit('backups', error);
       clear(root).append(el('p', `Не удалось загрузить копии: ${error.message}`, 'error'));
     }
   }
 
   async function loadModels() {
-    const root = $('models');
+    // Keep the section (form + counter) intact; only replace the list container.
+    const root = $('models-list');
     const counter = $('models-count');
     if (!root) return;
     try {
@@ -320,7 +348,7 @@
                 await api(`/runtime-config/models/${encodeURIComponent(model.model_id)}/download`, {method: 'POST'});
               }
               notify(`Модель ${model.model_id} скачана.`);
-              await loadModels();
+              await reloadSection('models');
             } catch (error) {
               notify(`Не удалось скачать модель: ${error.message}`, true);
               download.disabled = false;
@@ -335,6 +363,7 @@
         root.append(card);
       }
     } catch (error) {
+      noteRateLimit('models', error);
       clear(root).append(el('p', `Не удалось загрузить модели: ${error.message}`, 'error'));
     }
   }
@@ -358,7 +387,7 @@
       })});
       if (status) { status.className = 'form-status ok'; status.textContent = 'Manifest сохранён. Теперь веса можно скачать.'; }
       notify('Manifest модели сохранён.');
-      await loadModels();
+      await reloadSection('models');
     } catch (error) {
       if (status) { status.className = 'form-status bad'; status.textContent = `Не удалось сохранить manifest: ${error.message}`; }
       notify(error.message, true);
@@ -397,6 +426,7 @@
       }
       root.append(group);
     } catch (error) {
+      noteRateLimit('replication', error);
       clear(root).append(el('p', `Не удалось загрузить состояние репликации: ${error.message}`, 'error'));
     }
   }
@@ -407,14 +437,65 @@
     try {
       const result = await api('/replication/export', {method: 'POST'});
       notify(`Snapshot экспортирован: ${result.path}`);
-      await loadReplication();
+      await reloadSection('replication');
     } catch (error) {
       notify(error.message, true);
     } finally {
       button.disabled = false;
     }
   });
-  $('replica-refresh')?.addEventListener('click', loadReplication);
+  $('replica-refresh')?.addEventListener('click', () => reloadSection('replication'));
+
+  // Shared app.js preserves the real status on error.status and the server's
+  // Retry-After on error.retryAfter. Never retry a mutation automatically: a
+  // 429 needs the person to wait and try again.
+  function retryAfterMs(error) {
+    const raw = error?.retryAfter;
+    if (raw === undefined || raw === null || raw === '') return RETRY_AFTER_FALLBACK_MS;
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds)) {
+      return Math.min(Math.max(seconds * 1000, 1000), RETRY_AFTER_MAX_MS);
+    }
+    // HTTP-date form, e.g. "Wed, 21 Oct 2026 07:28:00 GMT".
+    const at = Date.parse(String(raw));
+    if (Number.isFinite(at)) {
+      return Math.min(Math.max(at - Date.now(), 1000), RETRY_AFTER_MAX_MS);
+    }
+    return RETRY_AFTER_FALLBACK_MS;
+  }
+
+  function throttleRemaining(section) {
+    const until = throttledUntil.get(section) || 0;
+    const remaining = until - Date.now();
+    if (remaining <= 0) {
+      if (until) throttledUntil.delete(section);
+      return 0;
+    }
+    return remaining;
+  }
+
+  function throttleSection(section, error) {
+    if (!section) return 0;
+    const until = Date.now() + retryAfterMs(error);
+    throttledUntil.set(section, until);
+    return until;
+  }
+
+  function noteRateLimit(section, error) {
+    if (error?.status !== 429) return false;
+    throttleSection(section, error);
+    return true;
+  }
+
+  function appendRateLimit(box, section, title, error) {
+    if (error?.status !== 429) return false;
+    const until = throttleSection(section, error);
+    box.dataset.i18n = 'training.rateLimited';
+    box.append(el('strong', `${title} · ${MESSAGES.rateLimitedTitle}`));
+    box.append(el('span', MESSAGES.rateLimitedBody));
+    box.append(el('span', MESSAGES.rateLimitedWait(Math.max(1, Math.ceil((until - Date.now()) / 1000)))));
+    return true;
+  }
 
   function renderSnapshotList(snapshots, root) {
     const group = el('div', undefined, 'kv-group');
@@ -449,8 +530,31 @@
       }
       renderSnapshotList(snapshots, root);
     } catch (error) {
-      clear(root).append(el('p', `Не удалось загрузить snapshots: ${error.message}`, 'error'));
+      clear(root).append(el('div', undefined, 'callout warn'));
+      if (!appendRateLimit(root.lastChild, 'training', 'Snapshots', error)) {
+        root.lastChild.append(el('span', `Не удалось загрузить snapshots: ${error.message}`));
+      }
     }
+  }
+
+  // Snapshot creation can fail for real policy reasons, not only because there
+  // is "one verified record". Keep the server reason and add the next step.
+  function snapshotNextStep(error) {
+    const detail = error?.detail;
+    const code = detail && typeof detail === 'object'
+      ? String(detail.code || detail.error_code || detail.reason || '')
+      : '';
+    const text = `${code} ${error?.message || ''} ${typeof detail === 'string' ? detail : ''}`.toLowerCase();
+    if (/split[_ ]?overlap|пересечен/.test(text)) {
+      return 'Разделы набора пересекаются: уберите одинаковые примеры между train, dev и holdout, затем повторите.';
+    }
+    if (/holdout/.test(text)) {
+      return 'Нужна независимая непустая holdout-выборка: добавьте отдельные проверенные примеры для проверки и повторите.';
+    }
+    if (/no verified|verified.*(record|experience)|нет проверенных|недостаточно проверенных/.test(text)) {
+      return 'Проверенных примеров нет: подтвердите ответы в чате («Полезно») или добавьте проверенный опыт, затем повторите.';
+    }
+    return 'Причина указана сервером выше; устраните её и повторите создание снимка.';
   }
 
   $('create-snapshot')?.addEventListener('click', async event => {
@@ -461,11 +565,15 @@
     try {
       const result = await api('/training/snapshots', {method: 'POST', body: JSON.stringify({seed: 0})});
       notify(`Snapshot ${result.snapshot.snapshot_id} создан.`);
-      await loadTraining();
+      await reloadSection('training');
     } catch (error) {
       if (root) {
         clear(root).append(el('div', undefined, 'callout warn'));
-        root.lastChild.append(el('span', `Snapshot не создан: ${error.message}. Нужен хотя бы один verified-запись опыта.`));
+        // el() uses textContent, so even a structured server detail stays text.
+        if (!appendRateLimit(root.lastChild, 'training', 'Snapshot не создан', error)) {
+          root.lastChild.append(el('strong', `Snapshot не создан · HTTP ${error?.status ?? '?'}`));
+          root.lastChild.append(el('span', `${error.message}. ${snapshotNextStep(error)}`));
+        }
       }
       notify(error.message, true);
     } finally {
@@ -535,8 +643,12 @@
       renderTrainingOutcome(root, 'Preflight', result);
       notify(result.ready ? 'Preflight пройден — можно запускать обучение.' : 'Preflight нашёл блокеры.', !result.ready);
     } catch (error) {
-      if (root) clear(root).append(el('div', undefined, 'callout warn'));
-      if (root) root.lastChild.append(el('span', `Preflight не выполнен: ${error.message}`));
+      if (root) {
+        clear(root).append(el('div', undefined, 'callout warn'));
+        if (!appendRateLimit(root.lastChild, 'training', 'Preflight', error)) {
+          root.lastChild.append(el('span', `Preflight не выполнен: ${error.message}`));
+        }
+      }
       notify(error.message, true);
     } finally {
       button.disabled = false;
@@ -554,8 +666,12 @@
       renderTrainingOutcome(root, 'Результат обучения', result.training || result);
       notify(result.training?.status === 'completed' ? 'Шаг обучения выполнен.' : 'Обучение завершилось без успеха — смотрите блокеры.', result.training?.status !== 'completed');
     } catch (error) {
-      if (root) clear(root).append(el('div', undefined, 'callout warn'));
-      if (root) root.lastChild.append(el('span', `Обучение не запущено: ${error.message}`));
+      if (root) {
+        clear(root).append(el('div', undefined, 'callout warn'));
+        if (!appendRateLimit(root.lastChild, 'training', 'Обучение', error)) {
+          root.lastChild.append(el('span', `Обучение не запущено: ${error.message}`));
+        }
+      }
       notify(error.message, true);
     } finally {
       button.disabled = false;
@@ -613,7 +729,7 @@
               await api(`/integrations/executors/${encodeURIComponent(agent.id)}`, {method: 'PATCH', body: JSON.stringify({enabled: true})});
               notify(`Агент ${info.title} подключён.`);
             }
-            await loadIntegrations();
+            await reloadSection('external-agents');
           } catch (error) {
             notify(`Не удалось изменить подключение: ${error.message}`, true);
             toggle.disabled = false;
@@ -624,6 +740,7 @@
         root.append(card);
       }
     } catch (error) {
+      noteRateLimit('external-agents', error);
       clear(root).append(el('p', `Не удалось загрузить внешних агентов: ${error.message}`, 'error'));
     }
   }
@@ -649,21 +766,42 @@
       }
       const agents = data.agents || [];
       const models = data.models || [];
+      const modelQuotas = data.model_quotas || {};
+      const limitedModels = models.filter(model => modelQuotas[model.model_id]?.exhausted);
       const quotaText = quota.exhausted
         ? `${quota.message || 'бесплатный лимит исчерпан'}${quota.retry_after_seconds ? ` · повтор через ${quota.retry_after_seconds} с` : ''}`
-        : 'доступен';
+        : limitedModels.length
+          ? limitedModels.map(model => model.display_name || model.model_id).join(', ')
+          : 'активных ограничений нет';
       root.append(kvGroup('Состояние OpenCode', [
         ['Статус', labels[data.status] || data.status || 'не найден'],
         ['CLI OpenCode', data.cli || 'не найден', true],
         ['Каталог моделей', data.catalog_source === 'opencode_cli' ? 'OpenCode CLI' : (data.catalog_source || 'OpenCode CLI'), true],
         ['Модели OpenCode', models.length ? models.map(model => model.display_name || model.model_id).join(', ') : 'не обнаружены'],
-        ['Лимит бесплатных моделей', quotaText],
+        ['Модели с исчерпанным лимитом', quotaText],
         ['Предпочитаемая модель', data.preferred_model || '—', true],
         ['Последняя ошибка', data.last_error || '—', true],
         ['Агенты', agents.length ? agents.map(agent => `${agent.display_name || agent.id}${agent.version ? ` ${agent.version}` : ''}`).join(', ') : 'не обнаружены'],
       ]));
     } catch (error) {
-      clear(root).append(el('p', `Не удалось прочитать статус OpenCode: ${error.message}`, 'error'));
+      noteRateLimit('opencode', error);
+      const detail = error?.detail;
+      const rawMessage = error?.message || detail?.message || String(error);
+      const message = `Не удалось прочитать статус OpenCode: ${rawMessage}`;
+      clear(root).append(el('p', message, 'error'));
+      const isAuth = error?.status === 401
+        || String(rawMessage).includes('X-API-Key')
+        || String(detail?.message || '').includes('X-API-Key');
+      if (isAuth) {
+        root.append(el('p', 'Введите ключ доступа, предоставленный администратором сервера.', 'muted'));
+        // /settings has no modal key dialog: the shared openConnection() either
+        // shows the dialog (dashboard) or focuses the inline API-key field here.
+        const openKeyField = el('button', 'Перейти к полю ключа', 'secondary small-button');
+        openKeyField.addEventListener('click', () => revealApiAuthCard());
+        const row = el('div', '', 'stack');
+        row.append(openKeyField);
+        root.append(row);
+      }
     }
   }
 
@@ -673,7 +811,7 @@
     try {
       await api('/integrations/opencode/reset-quota', {method: 'POST'});
       notify('Кэш лимита OpenCode сброшен: следующая попытка выполнится сразу.');
-      await loadOpenCodeStatus();
+      await reloadSection('opencode');
     } catch (error) {
       notify(error.message, true);
     } finally {
@@ -687,14 +825,14 @@
     try {
       const result = await api('/integrations/opencode/sync', {method: 'POST'});
       notify(`Синхронизировано агентов: ${result.synced.length}.`);
-      await loadIntegrations();
+      await reloadSection('external-agents');
     } catch (error) {
       notify(error.message, true);
     } finally {
       button.disabled = false;
     }
   });
-  $('refresh-agents-btn')?.addEventListener('click', () => { loadIntegrations(); loadOpenCodeStatus(); });
+  $('refresh-agents-btn')?.addEventListener('click', () => { reloadSection('external-agents'); reloadSection('opencode'); });
 
   async function loadSystemSettings() {
     const root = $('settings');
@@ -723,6 +861,9 @@
     });
     if (raw) raw.textContent = json(payload);
     const failed = results.filter(result => result.status === 'rejected').length;
+    results.forEach(result => {
+      if (result.status === 'rejected') noteRateLimit('system', result.reason);
+    });
     if (failed) notify(`Не удалось прочитать ${failed} набор(а) системных настроек.`, true);
   }
 
@@ -732,29 +873,129 @@
     try {
       const backup = await api('/settings/backup', {method: 'POST'});
       notify(`Создана копия ${backup.backup_id}.`);
-      await loadBackups();
+      await reloadSection('backups');
     } catch (error) {
       notify(error.message, true);
     } finally {
       button.disabled = false;
     }
   });
-  $('refresh-backups')?.addEventListener('click', loadBackups);
+  $('refresh-backups')?.addEventListener('click', () => reloadSection('backups'));
 
-  async function load() {
-    await Promise.allSettled([
-      loadBackups(),
-      loadModels(),
-      loadTraining(),
-      loadReplication(),
-      loadIntegrations(),
-      loadOpenCodeStatus(),
-      loadSystemSettings(),
-    ]);
+  // ---- Focused loading of settings panels ---------------------------------
+  // The dashboard already polls task state. A deep link such as
+  // /settings#training must not fan out to every other panel: the shared
+  // 60/min API budget would be exhausted and the snapshot POST would 429.
+  const SECTION_LOADERS = {
+    backups: loadBackups,
+    models: loadModels,
+    training: loadTraining,
+    replication: loadReplication,
+    'external-agents': loadIntegrations,
+    opencode: loadOpenCodeStatus,
+    system: loadSystemSettings,
+  };
+  const CONFIG_SECTIONS = ['routing', 'security', 'learning'];
+  const loadedSections = new Set();
+  let focused = null;
+  let revealArmed = false;
+
+  function sectionFromHash() {
+    const raw = String(location.hash || '').replace(/^#/, '');
+    try { return decodeURIComponent(raw); } catch (_) { return raw; }
   }
 
-  loadApiAuthInfo();
-  loadLocalConfig();
-  window.addEventListener('synapse-refresh', load);
-  load();
+  function loadSection(section) {
+    const loader = SECTION_LOADERS[section];
+    if (!loader || loadedSections.has(section)) return Promise.resolve();
+    // Lazy/scroll/hash loading is automatic: respect the panel's cooldown so
+    // it cannot spend the shared budget while its 429 window is open.
+    if (throttleRemaining(section)) return Promise.resolve();
+    loadedSections.add(section);
+    return Promise.resolve().then(loader);
+  }
+
+  function reloadSection(section) {
+    // Explicit refresh buttons and post-mutation reloads are user-driven and
+    // may retry; a new 429 re-arms the panel's Retry-After window.
+    loadedSections.add(section);
+    return SECTION_LOADERS[section]?.() || Promise.resolve();
+  }
+
+  function reloadLoadedSections() {
+    // synapse-refresh reloads the focused section and every already-loaded
+    // panel exactly once, and skips panels whose 429 window is still open.
+    // Re-requesting a throttled panel here is what exhausted the shared
+    // 60/min budget (and produced the original 429 burst).
+    const sections = new Set(loadedSections);
+    if (focused && SECTION_LOADERS[focused]) sections.add(focused);
+    sections.forEach(section => {
+      if (!throttleRemaining(section)) SECTION_LOADERS[section]();
+    });
+  }
+
+  function revealVisible() {
+    for (const section of Object.keys(SECTION_LOADERS)) {
+      if (loadedSections.has(section)) continue;
+      const node = $(section);
+      if (!node) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.top < window.innerHeight + 120 && rect.bottom > -120) loadSection(section);
+    }
+  }
+
+  function startLazyLoading() {
+    // Arm on a real gesture: the browser's scroll-to-hash on page load is not
+    // a user visit and must not drag unrelated panels into the request burst.
+    ['wheel', 'touchstart', 'pointerdown', 'keydown'].forEach(type => {
+      window.addEventListener(type, () => { revealArmed = true; }, {passive: true, once: true});
+    });
+    window.addEventListener('scroll', () => { if (revealArmed) revealVisible(); }, {passive: true});
+    if (typeof IntersectionObserver !== 'function') return; // scroll fallback is enough
+    const observer = new IntersectionObserver(entries => {
+      if (!revealArmed) return;
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          observer.unobserve(entry.target);
+          loadSection(entry.target.id);
+        }
+      }
+    }, {threshold: 0.25});
+    Object.keys(SECTION_LOADERS).forEach(section => {
+      const node = $(section);
+      if (node) observer.observe(node);
+    });
+  }
+
+  function load() {
+    // Plain /settings keeps the historic default: every panel loads once.
+    Object.keys(SECTION_LOADERS).forEach(loadSection);
+  }
+
+  function start() {
+    // Auth state is required by the training flow; config keeps the normal
+    // /settings form defaults. Neither is an unrelated panel.
+    loadApiAuthInfo();
+    loadLocalConfig();
+
+    const hash = sectionFromHash();
+    focused = (SECTION_LOADERS[hash] || CONFIG_SECTIONS.includes(hash)) ? hash : null;
+    if (focused) {
+      // Direct deep link: only its own data (e.g. training snapshots) loads.
+      // The model list stays lazy until an action needs it or it becomes visible.
+      if (SECTION_LOADERS[focused]) loadSection(focused);
+    } else {
+      load();
+    }
+
+    window.addEventListener('hashchange', () => {
+      const section = sectionFromHash();
+      focused = (SECTION_LOADERS[section] || CONFIG_SECTIONS.includes(section)) ? section : null;
+      if (SECTION_LOADERS[section]) loadSection(section);
+    });
+    startLazyLoading();
+  }
+
+  window.addEventListener('synapse-refresh', reloadLoadedSections);
+  start();
 })();

@@ -34,5 +34,16 @@ submission at `POST /api/v1/sessions/{id}/agent-tasks`, status at
 `POST /api/v1/tasks/{id}/cancel`. Interrupted jobs age out after their deadline
 and can be submitted again from the dashboard.
 
+Both mutating routes now execute only through `InvocationService` manifests
+(`agent_task/submit`, `agent_task/cancel`; see
+`docs/architecture/managed-agent-task-gate.md`): submission requires
+`agent:invoke`, risk 4, owner approval and an idempotency key; cancellation
+requires `agent:lifecycle`, risk 2, with optional idempotency. The loopback/
+origin check is retained before the gate; `approval_id` and `idempotency_key`
+are query params (CORS `allow_headers` does not include `Idempotency-Key`).
+The dashboard generates a stable key per attempt, shows the `approval_id` when
+approval is required and repeats the action after approval in the Approvals tab.
+Every successful mutation carries `invocation_receipt`.
+
 Run the focused verification with
 `python -m pytest tests/unit/test_managed_agent_runs.py tests/unit/test_opencode_provider_quota.py`.

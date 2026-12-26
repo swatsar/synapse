@@ -50,8 +50,20 @@ def check_training_preflight(
     else:
         evidence["snapshot_id"] = snapshot.snapshot_id
         evidence["snapshot_manifest_hash"] = snapshot.manifest_hash
+        if not snapshot.train_ids:
+            blockers.append("non_empty_train_required")
         if not snapshot.holdout_ids:
             blockers.append("non_empty_holdout_required")
+        # Persisted snapshots from older versions may still carry a record in
+        # more than one split; never let such a malformed snapshot reach
+        # training even though its holdout looks non-empty.
+        splits = (set(snapshot.train_ids), set(snapshot.dev_ids), set(snapshot.holdout_ids))
+        if (
+            (splits[0] & splits[1])
+            or (splits[0] & splits[2])
+            or (splits[1] & splits[2])
+        ):
+            blockers.append("dataset_split_overlap")
 
     if not base_model:
         blockers.append("frozen_open_weight_base_model_required")

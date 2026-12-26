@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 
 from synapse.api.app import app
+from synapse.api.invocation_service import get_invocation_service
+from tests.helpers.gated_client import GatedClient, LocalTrainingSandbox
 from synapse.training.locking import TrainingLock
 
 
@@ -38,7 +40,10 @@ def test_training_run_returns_blocked_evidence_when_lock_is_held(
     lock = TrainingLock(tmp_path / ".synapse" / "training.lock")
     assert lock.acquire() is True
     try:
-        with TestClient(app) as client:
+        with TestClient(app) as raw_client:
+            import os
+            os.environ.setdefault("SYNAPSE_TRAINING_ALLOW_UNISOLATED", "1")
+            client = GatedClient(raw_client, get_invocation_service(), LocalTrainingSandbox())
             response = client.post(
                 "/api/v1/training/run",
                 json={
@@ -52,7 +57,7 @@ def test_training_run_returns_blocked_evidence_when_lock_is_held(
     finally:
         lock.release()
 
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text
     evidence = response.json()["training"]
     assert evidence["status"] == "blocked"
     assert evidence["blockers"] == ["training_running_in_another_process"]
@@ -60,3 +65,5 @@ def test_training_run_returns_blocked_evidence_when_lock_is_held(
     assert evidence["snapshot_manifest_hash"] == "manifest-hash"
     assert evidence["base_model_hash"] != ""
     assert evidence["run_id"].startswith("train_")
+
+

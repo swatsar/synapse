@@ -55,7 +55,8 @@ class WorkEngine:
                     description TEXT NOT NULL, status TEXT NOT NULL,
                     priority INTEGER NOT NULL, exclusive INTEGER NOT NULL,
                     budget_id TEXT, version INTEGER NOT NULL, lease_owner TEXT,
-                    lease_token TEXT, lease_expires TEXT, created_at TEXT NOT NULL
+                    lease_token TEXT, lease_expires TEXT, checkpoint_id TEXT,
+                    created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS runs(
                     id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL,
@@ -83,6 +84,18 @@ class WorkEngine:
                 );
                 """
             )
+            # Older databases predate checkpoint linkage; add the column in
+            # place so existing task/run history is preserved.
+            task_columns = {
+                row["name"]
+                for row in await (await self._db.execute(
+                    "PRAGMA table_info(tasks)"
+                )).fetchall()
+            }
+            if "checkpoint_id" not in task_columns:
+                await self._db.execute(
+                    "ALTER TABLE tasks ADD COLUMN checkpoint_id TEXT"
+                )
             await self._db.commit()
         return self._db
 
@@ -100,10 +113,15 @@ class WorkEngine:
         async with self._lock:
             db = await self._conn()
             await db.execute(
-                "INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (task.id, task.project_id, task.title, task.description, task.status.value,
-                 task.priority, int(task.exclusive), task.budget_id, task.version,
-                 None, None, None, task.created_at),
+                "INSERT INTO tasks("
+                "id, project_id, title, description, status, priority, exclusive, "
+                "budget_id, version, lease_owner, lease_token, lease_expires, "
+                "checkpoint_id, created_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (task.id, task.project_id, task.title, task.description,
+                 task.status.value, task.priority, int(task.exclusive),
+                 task.budget_id, task.version, None, None, None,
+                 task.checkpoint_id, task.created_at),
             )
             await db.commit()
         return task
@@ -129,6 +147,17 @@ class WorkEngine:
             db = await self._conn()
             row = await (await db.execute("SELECT * FROM runs WHERE id=?", (run_id,))).fetchone()
         return dict(row) if row else None
+
+    async def attach_checkpoint(self, task_id: str, checkpoint_id: str) -> bool:
+        """Link a durable checkpoint to its task without a lifecycle change."""
+        async with self._lock:
+            db = await self._conn()
+            cur = await db.execute(
+                "UPDATE tasks SET checkpoint_id=?, version=version+1 WHERE id=?",
+                (checkpoint_id, task_id),
+            )
+            await db.commit()
+            return cur.rowcount == 1
 
     async def transition_task(
         self,
@@ -248,14 +277,27 @@ class WorkEngine:
         return Lease(task_id, owner_id, token, expiry, version)
 
     async def heartbeat(self, lease: Lease, lease_seconds: int = 60) -> bool:
+        """Renew a lease while its owner still holds it.
+
+        A lease must stay renewable after the task moves from ``leased`` to
+        ``running``: the API transitions the task immediately after checkout,
+        so restricting renewal to ``leased`` silently expired every long task.
+        """
         if lease_seconds < 0:
             lease_seconds = 0
         expiry = (datetime.now(UTC) + timedelta(seconds=lease_seconds)).isoformat()
         async with self._lock:
             db = await self._conn()
             cur = await db.execute(
-                "UPDATE tasks SET lease_expires=?,version=version+1 WHERE id=? AND status=? AND lease_owner=? AND lease_token=? AND lease_expires >= ?",
-                (expiry, lease.task_id, WorkStatus.LEASED.value, lease.owner_id, lease.token, datetime.now(UTC).isoformat()),
+                "UPDATE tasks SET lease_expires=?,version=version+1 "
+                "WHERE id=? AND status IN (?,?) AND lease_owner=? AND lease_token=? "
+                "AND lease_expires >= ?",
+                (
+                    expiry, lease.task_id,
+                    WorkStatus.LEASED.value, WorkStatus.RUNNING.value,
+                    lease.owner_id, lease.token,
+                    datetime.now(UTC).isoformat(),
+                ),
             )
             await db.commit()
             return cur.rowcount == 1
@@ -286,17 +328,107 @@ class WorkEngine:
             return True
 
     async def recover_expired_leases(self) -> int:
-        """Return expired leases to queued without touching active workers."""
+        """Compatibility wrapper returning how many tasks were requeued.
+
+        Lease recovery now also fails interrupted ``running`` tasks and their
+        runs, because returning a task to the queue while its run still claims
+        to be active makes the two ledgers disagree. See
+        :meth:`recover_after_restart`.
+        """
+        recovered = await self.recover_after_restart()
+        return recovered["requeued"]
+
+    async def recover_after_restart(self) -> dict[str, int]:
+        """Reconcile tasks whose lease is gone.
+
+        Called once at startup and then periodically, so it must also be safe
+        while workers are alive: only tasks whose lease already expired (or
+        that have no lease at all) are touched. Expired ``leased`` tasks return
+        to the queue; a ``running`` task cannot be resumed safely because its
+        side effects are unknown, so it is failed with an explicit reason
+        instead of staying ``running`` forever. Any non-terminal run belonging
+        to those tasks is failed as well so the task and run ledgers never
+        contradict each other.
+
+        Returns:
+            ``{"requeued": n, "failed": n}`` for tasks.
+        """
         now = datetime.now(UTC).isoformat()
+        requeued = 0
+        failed = 0
         async with self._lock:
             db = await self._conn()
-            cur = await db.execute(
-                "UPDATE tasks SET status=?, lease_owner=NULL, lease_token=NULL, lease_expires=NULL, version=version+1 "
-                "WHERE status=? AND lease_expires IS NOT NULL AND lease_expires < ?",
-                (WorkStatus.QUEUED.value, WorkStatus.LEASED.value, now),
-            )
+            rows = await (await db.execute(
+                "SELECT id, status, version FROM tasks "
+                "WHERE status IN (?,?) "
+                # ``<=`` matches checkout(): an expiry equal to now is already
+                # expired, and clock resolution can make the timestamps equal.
+                "AND (lease_expires IS NULL OR lease_expires <= ?)",
+                (WorkStatus.LEASED.value, WorkStatus.RUNNING.value, now),
+            )).fetchall()
+            for row in rows:
+                current = WorkStatus(row["status"])
+                target = (
+                    WorkStatus.QUEUED
+                    if current == WorkStatus.LEASED
+                    else WorkStatus.FAILED
+                )
+                reason = (
+                    "lease expired before restart"
+                    if current == WorkStatus.LEASED
+                    else "execution interrupted by restart; side effects are unknown"
+                )
+                cur = await db.execute(
+                    "UPDATE tasks SET status=?, lease_owner=NULL, lease_token=NULL, "
+                    "lease_expires=NULL, version=version+1 "
+                    "WHERE id=? AND status=? AND version=?",
+                    (target.value, row["id"], current.value, row["version"]),
+                )
+                if cur.rowcount != 1:
+                    continue
+                if target == WorkStatus.QUEUED:
+                    requeued += 1
+                else:
+                    failed += 1
+                version = int(row["version"]) + 1
+                await db.execute(
+                    "INSERT INTO work_events(entity_type,entity_id,from_status,to_status,"
+                    "reason,version,created_at) VALUES(?,?,?,?,?,?,?)",
+                    (
+                        "task", row["id"], current.value, target.value,
+                        f"restart-recovery: {reason}", version, now,
+                    ),
+                )
+
+                # A run from the interrupted process cannot still be active.
+                run_rows = await (await db.execute(
+                    "SELECT id, status, revision FROM runs "
+                    "WHERE task_id=? AND status IN (?,?,?)",
+                    (
+                        row["id"], WorkStatus.QUEUED.value,
+                        WorkStatus.LEASED.value, WorkStatus.RUNNING.value,
+                    ),
+                )).fetchall()
+                for run in run_rows:
+                    run_revision = int(run["revision"]) + 1
+                    updated = await db.execute(
+                        "UPDATE runs SET status=?, revision=revision+1 "
+                        "WHERE id=? AND revision=?",
+                        (WorkStatus.FAILED.value, run["id"], run["revision"]),
+                    )
+                    if updated.rowcount != 1:
+                        continue
+                    await db.execute(
+                        "INSERT INTO work_events(entity_type,entity_id,from_status,"
+                        "to_status,reason,version,created_at) VALUES(?,?,?,?,?,?,?)",
+                        (
+                            "run", run["id"], run["status"],
+                            WorkStatus.FAILED.value,
+                            f"restart-recovery: {reason}", run_revision, now,
+                        ),
+                    )
             await db.commit()
-            return cur.rowcount
+        return {"requeued": requeued, "failed": failed}
 
     async def create_approval(self, approval: Approval) -> Approval:
         async with self._lock:

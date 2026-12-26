@@ -1,4 +1,5 @@
 """HTTP controls for verified dataset snapshots and real training preflight/run."""
+
 from __future__ import annotations
 
 import asyncio
@@ -17,9 +18,7 @@ from synapse.training import TrainingRunEvidence, check_training_preflight, trai
 from synapse.training.adapters import (
     discover_promoted_adapter,
     list_adapters,
-    pin_adapter,
     read_pin,
-    unpin_adapter,
 )
 from synapse.training.jobs import TrainingJobs
 from synapse.training.locking import TrainingLock
@@ -57,6 +56,15 @@ class TrainingRequest(BaseModel):
     require_gpu: bool = True
 
 
+def _load_snapshot(snapshot_id: str):
+    try:
+        return _snapshots().load(snapshot_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Dataset snapshot not found") from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=f"Dataset snapshot is invalid: {exc}") from exc
+
+
 def _resolve_model(model_id: str) -> str:
     manifest = get_model_registry().get(model_id)
     if manifest is None:
@@ -69,7 +77,8 @@ def _resolve_model(model_id: str) -> str:
 def _active_model_path() -> str | None:
     try:
         manifests = [
-            manifest for manifest in get_model_registry().list()
+            manifest
+            for manifest in get_model_registry().list()
             if manifest.status == "downloaded" and manifest.local_path
         ]
     except Exception:
@@ -91,12 +100,14 @@ async def list_snapshots() -> dict[str, Any]:
     return {"snapshots": _snapshots().list(), "protocol_version": PROTOCOL_VERSION}
 
 
-@router.post("/snapshots")
-async def create_snapshot(request: SnapshotRequest) -> dict[str, Any]:
+async def _create_snapshot_impl(request: SnapshotRequest) -> dict[str, Any]:
     store = _experience_store()
     try:
         snapshot = _snapshots().create(
-            store, seed=request.seed, train_ratio=request.train_ratio, dev_ratio=request.dev_ratio,
+            store,
+            seed=request.seed,
+            train_ratio=request.train_ratio,
+            dev_ratio=request.dev_ratio,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -105,33 +116,40 @@ async def create_snapshot(request: SnapshotRequest) -> dict[str, Any]:
     return {"snapshot": snapshot.to_dict(), "protocol_version": PROTOCOL_VERSION}
 
 
+@router.post("/snapshots")
+async def create_snapshot(
+    request: SnapshotRequest,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    result = await _gated_training_invoke(
+        "snapshot",
+        request.model_dump(),
+        key=idempotency_key,
+        approval_id=approval_id,
+    )
+    return {**result, "protocol_version": PROTOCOL_VERSION}
+
+
 @router.post("/preflight")
 async def training_preflight(request: TrainingRequest) -> dict[str, Any]:
     base_model = _resolve_model(request.model_id)
-    try:
-        snapshot = _snapshots().load(request.snapshot_id)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="Dataset snapshot not found") from exc
-    result = check_training_preflight(snapshot=snapshot, base_model=base_model, require_gpu=request.require_gpu)
+    snapshot = _load_snapshot(request.snapshot_id)
+    result = check_training_preflight(
+        snapshot=snapshot, base_model=base_model, require_gpu=request.require_gpu
+    )
     return result.to_dict()
 
 
-@router.post("/run")
-async def run_training(request: TrainingRequest) -> dict[str, Any]:
+async def _run_training_impl(request: TrainingRequest) -> dict[str, Any]:
     base_model = _resolve_model(request.model_id)
-    try:
-        snapshot = _snapshots().load(request.snapshot_id)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="Dataset snapshot not found") from exc
+    snapshot = _load_snapshot(request.snapshot_id)
     lock = TrainingLock(_workspace() / ".synapse" / "training.lock")
     if not lock.acquire():
         # Return the same evidence contract as a rejected run instead of
         # queueing a second full training job behind the autonomous loop.
         base_path = Path(base_model)
-        base_hash = (
-            await asyncio.to_thread(_sha256_tree, base_path)
-            if base_path.is_dir() else ""
-        )
+        base_hash = await asyncio.to_thread(_sha256_tree, base_path) if base_path.is_dir() else ""
         blocked = TrainingRunEvidence(
             status="blocked",
             run_id=f"train_{uuid.uuid4().hex}",
@@ -178,6 +196,21 @@ async def run_training(request: TrainingRequest) -> dict[str, Any]:
     return {"training": evidence, "protocol_version": PROTOCOL_VERSION}
 
 
+@router.post("/run")
+async def run_training(
+    request: TrainingRequest,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    result = await _gated_training_invoke(
+        "train",
+        {**request.model_dump(), "mode_job": False},
+        key=idempotency_key,
+        approval_id=approval_id,
+    )
+    return {**result, "protocol_version": PROTOCOL_VERSION}
+
+
 # ----------------------------------------------------------------------
 # Adapter history, pinning and rollback
 # ----------------------------------------------------------------------
@@ -195,6 +228,70 @@ def _adapter_payload() -> dict[str, Any]:
     }
 
 
+async def _gated_training_invoke(
+    action: str,
+    params: dict[str, Any],
+    *,
+    key: str | None,
+    approval_id: str | None,
+):
+    from fastapi import HTTPException
+
+    from synapse.api.invocation_service import get_invocation_service
+    from synapse.core.invocation import (
+        ApprovalReference,
+        InvocationRequest,
+        InvocationStatus,
+        action_fingerprint,
+    )
+    from synapse.security.principal import operator_principal
+
+    service = get_invocation_service()
+    approval = None
+    if approval_id:
+        approval = ApprovalReference(
+            approval_id=approval_id,
+            fingerprint=action_fingerprint("model", action, params),
+        )
+    result = await service.invoke(
+        InvocationRequest(
+            principal=operator_principal(
+                service.capability_manager,
+                workspace_root=service.workspace_root,
+                principal_id="api-operator",
+            ),
+            action_type="model",
+            action_name=action,
+            params=params,
+            idempotency_key=key,
+            approval=approval,
+            resource_scope=(str(service.workspace_root),),
+            deadline=None,
+            workspace_id=str(service.workspace_root),
+        )
+    )
+    if not result.success:
+        detail = {
+            "status": result.status.value,
+            "error": result.error,
+            "requires_approval": bool(result.requires_approval),
+            "invocation_receipt": result.receipt,
+        }
+        if result.status is InvocationStatus.APPROVAL_REQUIRED:
+            detail.update(result.result or {})
+        code = (
+            403
+            if result.status in (InvocationStatus.DENIED, InvocationStatus.APPROVAL_REQUIRED)
+            else (
+                404
+                if result.status is InvocationStatus.NOT_FOUND
+                else 409 if result.status is InvocationStatus.CONFLICT else 502
+            )
+        )
+        raise HTTPException(status_code=code, detail=detail)
+    return {**(result.result or {}), "invocation_receipt": result.receipt}
+
+
 @router.get("/adapters")
 async def adapters_history() -> dict[str, Any]:
     """Full adapter history with pin/selection state for rollback."""
@@ -202,31 +299,41 @@ async def adapters_history() -> dict[str, Any]:
 
 
 @router.post("/adapters/{name}/activate")
-async def activate_adapter(name: str) -> dict[str, Any]:
-    """Pin a promoted adapter; inference loads it on the next response."""
-    try:
-        payload = pin_adapter(_workspace(), name)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    _clear_adapter_cache()
-    return _adapter_payload() | {"activation": payload}
+async def activate_adapter(
+    name: str,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Pin a promoted adapter through the invocation gate."""
+    result = await _gated_training_invoke(
+        "adapter_activate",
+        {"adapter_name": name},
+        key=idempotency_key,
+        approval_id=approval_id,
+    )
+    return {**result, "protocol_version": PROTOCOL_VERSION}
 
 
 @router.post("/adapters/auto")
-async def activate_newest_adapter() -> dict[str, Any]:
-    """Drop the pin and return to newest-promoted selection."""
-    unpin_adapter(_workspace())
-    _clear_adapter_cache()
-    return _adapter_payload() | {"activation": {"pinned": None}}
+async def activate_newest_adapter(
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Drop the pin through the invocation gate."""
+    result = await _gated_training_invoke(
+        "adapter_activate", {}, key=idempotency_key, approval_id=approval_id
+    )
+    return {**result, "protocol_version": PROTOCOL_VERSION}
 
 
 # ----------------------------------------------------------------------
 # Background training jobs: progress, status, cancellation
 # ----------------------------------------------------------------------
 def _blocked_evidence(
-    *, base_model: str, snapshot: Any, mode: str,
+    *,
+    base_model: str,
+    snapshot: Any,
+    mode: str,
 ) -> TrainingRunEvidence:
     base_path = Path(base_model)
     base_hash = _sha256_tree(base_path) if base_path.is_dir() else ""
@@ -243,14 +350,10 @@ def _blocked_evidence(
     )
 
 
-@router.post("/runs", status_code=202)
-async def start_training_job(request: TrainingRequest) -> dict[str, Any]:
+async def _start_training_job_impl(request: TrainingRequest) -> dict[str, Any]:
     """Queue a real training run and return immediately with a job id."""
     base_model = _resolve_model(request.model_id)
-    try:
-        snapshot = _snapshots().load(request.snapshot_id)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="Dataset snapshot not found") from exc
+    snapshot = _load_snapshot(request.snapshot_id)
     jobs = TrainingJobs(_workspace())
     for existing in jobs.list(limit=50):
         if existing.get("status") in {"queued", "running"}:
@@ -267,9 +370,13 @@ async def start_training_job(request: TrainingRequest) -> dict[str, Any]:
     def runner(run_id: str, cancel_event, progress) -> dict[str, Any]:
         lock = TrainingLock(_workspace() / ".synapse" / "training.lock")
         if not lock.acquire():
-            return {"training": _blocked_evidence(
-                base_model=base_model, snapshot=snapshot, mode=request.mode,
-            ).to_dict()}
+            return {
+                "training": _blocked_evidence(
+                    base_model=base_model,
+                    snapshot=snapshot,
+                    mode=request.mode,
+                ).to_dict()
+            }
         store = _experience_store()
         try:
             result = train_lora(
@@ -310,10 +417,27 @@ async def start_training_job(request: TrainingRequest) -> dict[str, Any]:
     }
 
 
+@router.post("/runs", status_code=202)
+async def start_training_job(
+    request: TrainingRequest,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    result = await _gated_training_invoke(
+        "train",
+        {**request.model_dump(), "mode_job": True},
+        key=idempotency_key,
+        approval_id=approval_id,
+    )
+    return {**result, "protocol_version": PROTOCOL_VERSION}
+
+
 @router.get("/runs")
 async def list_training_jobs(limit: int = 20) -> dict[str, Any]:
-    return {"jobs": TrainingJobs(_workspace()).list(limit=limit),
-            "protocol_version": PROTOCOL_VERSION}
+    return {
+        "jobs": TrainingJobs(_workspace()).list(limit=limit),
+        "protocol_version": PROTOCOL_VERSION,
+    }
 
 
 @router.get("/runs/{run_id}")
@@ -324,8 +448,7 @@ async def get_training_job(run_id: str) -> dict[str, Any]:
     return {"job": job, "protocol_version": PROTOCOL_VERSION}
 
 
-@router.post("/runs/{run_id}/cancel")
-async def cancel_training_job(run_id: str) -> dict[str, Any]:
+async def _cancel_training_job_impl(run_id: str) -> dict[str, Any]:
     jobs = TrainingJobs(_workspace())
     job = jobs.get(run_id)
     if job is None:
@@ -337,6 +460,21 @@ async def cancel_training_job(run_id: str) -> dict[str, Any]:
         "reason": None if cancelled else "job_unknown_or_terminal",
         "protocol_version": PROTOCOL_VERSION,
     }
+
+
+@router.post("/runs/{run_id}/cancel")
+async def cancel_training_job(
+    run_id: str,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    result = await _gated_training_invoke(
+        "cancel",
+        {"run_id": run_id},
+        key=idempotency_key,
+        approval_id=approval_id,
+    )
+    return {**result, "protocol_version": PROTOCOL_VERSION}
 
 
 __all__ = ["router"]

@@ -1,5 +1,8 @@
 """Operator-started agent jobs in the local workspace task ledger."""
+
 from __future__ import annotations
+
+PROTOCOL_VERSION = "1.0"
 
 import asyncio
 import logging
@@ -18,6 +21,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from synapse.api.gated_action import invoke_gated_action
 from synapse.api.workspace_store import WorkspaceStore, utc_now
 from synapse.config.settings import local_only_enabled, selected_opencode_enabled
 from synapse.experience import ExperienceRecord, ExperienceStore, verify_task_outcome
@@ -69,10 +73,17 @@ def _final_harness_result(agent: str, outcome: HarnessResult) -> HarnessResult:
     if agent == "claude_code":
         for event in outcome.events:
             model = event.get("model")
-            if event.get("type") == "system" and event.get("subtype") == "init" and isinstance(model, str) and model:
+            if (
+                event.get("type") == "system"
+                and event.get("subtype") == "init"
+                and isinstance(model, str)
+                and model
+            ):
                 outcome = replace(outcome, receipt={**outcome.receipt, "model": model})
                 break
-    codex_completed = outcome.success and any(event.get("type") == "turn.completed" for event in outcome.events)
+    codex_completed = outcome.success and any(
+        event.get("type") == "turn.completed" for event in outcome.events
+    )
     for event in reversed(outcome.events):
         if agent == "codex" and codex_completed and event.get("type") == "item.completed":
             item = event.get("item")
@@ -83,10 +94,21 @@ def _final_harness_result(agent: str, outcome: HarnessResult) -> HarnessResult:
         if agent == "claude_code" and event.get("type") == "result":
             text = event.get("result")
             if event.get("is_error") is True:
-                code = re.search(r"\bAPI Error:\s*(\d{3})\b", text) if isinstance(text, str) else None
-                message = f"Claude Code: ошибка API {code[1]}." if code else "Claude Code сообщил об ошибке."
+                code = (
+                    re.search(r"\bAPI Error:\s*(\d{3})\b", text) if isinstance(text, str) else None
+                )
+                message = (
+                    f"Claude Code: ошибка API {code[1]}."
+                    if code
+                    else "Claude Code сообщил об ошибке."
+                )
                 return replace(outcome, success=False, error=message)
-            if outcome.success and event.get("subtype") == "success" and isinstance(text, str) and text.strip():
+            if (
+                outcome.success
+                and event.get("subtype") == "success"
+                and isinstance(text, str)
+                and text.strip()
+            ):
                 return replace(outcome, output=text)
     if outcome.success:
         return replace(outcome, success=False, error="Агент не подтвердил завершение задачи.")
@@ -156,11 +178,17 @@ class ManagedAgentRuns:
             if record is not None:
                 await self.stop(record)
 
-    def _finish(self, record: dict[str, Any], status: str, text: str, **fields: Any) -> dict[str, Any]:
+    def _finish(
+        self, record: dict[str, Any], status: str, text: str, **fields: Any
+    ) -> dict[str, Any]:
         task_id, session = record["id"], record["session_id"]
         current = self.store.update_task(
-            task_id, status=status, success=(status == "completed"), completed_at=utc_now(),
-            error=text if status == "failed" else None, **fields,
+            task_id,
+            status=status,
+            success=(status == "completed"),
+            completed_at=utc_now(),
+            error=text if status == "failed" else None,
+            **fields,
         )
         self.store.add_message(session, "assistant", text, task_id)
         self.store.add_event(session, task_id, "task", {"status": status})
@@ -187,9 +215,12 @@ class ManagedAgentRuns:
         steps = _visible_steps(outcome.events)
         actual_model = outcome.receipt.get("model")
         output = {
-            "content": outcome.output, "provider": payload["managed_agent"],
+            "content": outcome.output,
+            "provider": payload["managed_agent"],
             "model": actual_model or payload.get("model"),
-            "model_source": "reported" if actual_model else ("requested" if payload.get("model") else "unknown"),
+            "model_source": (
+                "reported" if actual_model else ("requested" if payload.get("model") else "unknown")
+            ),
         }
         result = {"action_result": {"outputs": [output]}, "agent_steps": steps}
         verification = verify_task_outcome(payload, result, workspace_root=self.workspace)
@@ -202,8 +233,10 @@ class ManagedAgentRuns:
             training["training_text"] += "\n\nObserved agent actions: " + ", ".join(visible_actions)
         eligible = bool(verification["passed"] is True and training["training_ready"])
         feedback = {
-            "model_backed": training["model_backed"], "training_ready": eligible,
-            "candidate_training_text": training["training_text"], "verification": verification,
+            "model_backed": training["model_backed"],
+            "training_ready": eligible,
+            "candidate_training_text": training["training_text"],
+            "verification": verification,
         }
         if eligible:
             feedback["training_text"] = training["training_text"]
@@ -211,13 +244,25 @@ class ManagedAgentRuns:
         result["learning"] = {"recorded": False, "eligible": False}
         self._finish(record, "completed", outcome.output, result=result, duration_ms=elapsed_ms)
         try:
-            self.experience.append(ExperienceRecord(
-                task_id=task_id, run_id=task_id, session_id=session, objective=record["task"],
-                executor=f"agent:{output['provider']}", provider=output["provider"], model=output["model"],
-                visible_events=steps, execution_success=True, verifier_passed=verification["passed"],
-                verifier_status=verification["status"], eligibility="eligible" if eligible else "ineligible",
-                feedback=feedback, latency_ms=elapsed_ms, provenance={"source": "managed_agent"},
-            ))
+            self.experience.append(
+                ExperienceRecord(
+                    task_id=task_id,
+                    run_id=task_id,
+                    session_id=session,
+                    objective=record["task"],
+                    executor=f"agent:{output['provider']}",
+                    provider=output["provider"],
+                    model=output["model"],
+                    visible_events=steps,
+                    execution_success=True,
+                    verifier_passed=verification["passed"],
+                    verifier_status=verification["status"],
+                    eligibility="eligible" if eligible else "ineligible",
+                    feedback=feedback,
+                    latency_ms=elapsed_ms,
+                    provenance={"source": "managed_agent"},
+                )
+            )
             result["learning"] = {"recorded": True, "eligible": eligible}
             self.store.update_task(task_id, result=result)
         except Exception:
@@ -239,8 +284,10 @@ def _local_operator(request: Request) -> None:
     except ValueError:
         local = False
     origin = request.headers.get("origin")
-    if not local or host not in {"127.0.0.1", "::1", "localhost"} or (
-        origin and origin != f"{request.url.scheme}://{request.url.netloc}"
+    if (
+        not local
+        or host not in {"127.0.0.1", "::1", "localhost"}
+        or (origin and origin != f"{request.url.scheme}://{request.url.netloc}")
     ):
         raise HTTPException(403, "Agent tasks require the local Synapse interface")
 
@@ -281,24 +328,56 @@ async def available_executors(request: Request) -> dict[str, Any]:
     if manager is not None:
         manager.recover_expired()
     models = [model.to_dict() for model in await _opencode_models()]
-    agents = [{"id": "opencode", "name": "OpenCode", "available": any(model["available"] for model in models), "models": models}]
+    agents = [
+        {
+            "id": "opencode",
+            "name": "OpenCode",
+            "available": any(model["available"] for model in models),
+            "models": models,
+        }
+    ]
     for name, cls in _CLI_HARNESSES.items():
         runner = cls(write_enabled=False)
-        agents.append({
-            "id": name, "name": "Codex" if name == "codex" else "Claude Code",
-            "available": _runner_available(runner), "models": [],
-        })
+        agents.append(
+            {
+                "id": name,
+                "name": "Codex" if name == "codex" else "Claude Code",
+                "available": _runner_available(runner),
+                "models": [],
+            }
+        )
     return {"agents": agents}
 
 
-@router.post("/sessions/{session_id}/agent-tasks", status_code=202)
-async def submit_agent_task(session_id: str, body: AgentTaskRequest, request: Request) -> dict[str, Any]:
-    manager = _manager(request)
+def _gate_idempotency_key(request: Request, explicit: str | None = None) -> str | None:
+    key = request.headers.get("Idempotency-Key") or explicit
+    if key is None:
+        return None
+    key = str(key).strip()
+    if not key or len(key) > 128:
+        raise HTTPException(400, "Invalid Idempotency-Key")
+    return key
+
+
+def _gate_record(result: dict[str, Any]) -> dict[str, Any]:
+    """Flatten the gated result for the dashboard's task-shaped response."""
+    record = result.get("record")
+    if not isinstance(record, dict):
+        raise HTTPException(502, "Managed agent task gate returned no record")
+    return {**record, "invocation_receipt": result.get("invocation_receipt") or {}}
+
+
+async def submit_agent_task_record(
+    manager: ManagedAgentRuns, body: "AgentTaskRequest", *, session_id: str
+) -> dict[str, Any]:
+    """Create and start one managed agent task (gate handlers call this)."""
     if not body.task.strip() or any(
-        len(value) > 1000 or (
+        len(value) > 1000
+        or (
             value.partition(":")[0].strip() in {"output_contains", "output_not_contains"}
             and not value.partition(":")[2].strip()
-        ) for value in body.acceptance_criteria
+        )
+        for value in body.acceptance_criteria
     ):
         raise HTTPException(422, "Invalid task or acceptance criteria")
     session = manager.store.get_session(session_id)
@@ -307,12 +386,16 @@ async def submit_agent_task(session_id: str, body: AgentTaskRequest, request: Re
     runner = None
     if body.agent == "opencode":
         models = await _opencode_models()
-        if not body.model or not any(model.model_id == body.model and model.available for model in models):
+        if not body.model or not any(
+            model.model_id == body.model and model.available for model in models
+        ):
             raise HTTPException(422, "Select an available OpenCode model")
     elif body.agent not in _CLI_HARNESSES:
         raise HTTPException(404, "Unknown agent")
     else:
-        runner = _CLI_HARNESSES[body.agent](timeout_seconds=body.timeout_seconds, write_enabled=False)
+        runner = _CLI_HARNESSES[body.agent](
+            timeout_seconds=body.timeout_seconds, write_enabled=False
+        )
         if not _runner_available(runner):
             raise HTTPException(409, "Connect an enabled native agent executable in Settings first")
     session = manager.store.get_session(session_id)
@@ -321,12 +404,16 @@ async def submit_agent_task(session_id: str, body: AgentTaskRequest, request: Re
     if len(manager.active) >= 4:
         raise HTTPException(429, "Four agent tasks are already active")
     payload = {
-        "managed_agent": body.agent, "model": body.model,
+        "managed_agent": body.agent,
+        "model": body.model,
         "acceptance_criteria": body.acceptance_criteria,
         "timeout_seconds": body.timeout_seconds,
     }
     record = manager.store.create_task(
-        session_id, body.task.strip(), payload, task_id=TASK_PREFIX + uuid.uuid4().hex,
+        session_id,
+        body.task.strip(),
+        payload,
+        task_id=TASK_PREFIX + uuid.uuid4().hex,
     )
     manager.store.add_message(session_id, "user", record["task"], record["id"])
 
@@ -336,28 +423,71 @@ async def submit_agent_task(session_id: str, body: AgentTaskRequest, request: Re
 
             try:
                 value = await OpenCodeCLIProvider(body.model, body.timeout_seconds).generate(
-                    task["task"], selected_by_user=True, cancellable=True,
+                    task["task"], selected_by_user=True, cancellable=True
                 )
             except RuntimeError as exc:
                 return HarnessResult(False, error=str(exc))
             return HarnessResult(True, output=value["content"], events=value["events"])
         assert runner is not None
-        outcome = await runner.execute(HarnessRequest(
-            task_id=task["id"], run_id=task["id"], prompt=task["task"],
-            workspace_id=str(manager.workspace), capabilities=("fs:read",),
-            metadata={"workspace_root": str(manager.workspace), "model": body.model, "managed_agent": True},
-        ))
+        outcome = await runner.execute(
+            HarnessRequest(
+                task_id=task["id"],
+                run_id=task["id"],
+                prompt=task["task"],
+                workspace_id=str(manager.workspace),
+                capabilities=("fs:read",),
+                metadata={
+                    "workspace_root": str(manager.workspace),
+                    "model": body.model,
+                    "managed_agent": True,
+                },
+            )
+        )
         return _final_harness_result(body.agent, outcome)
 
     manager.start(record, execute)
     return record
 
 
-@router.post("/tasks/{task_id}/cancel")
-async def cancel_agent_task(task_id: str, request: Request) -> dict[str, Any]:
-    manager = _manager(request)
+async def cancel_agent_task_record(manager: ManagedAgentRuns, task_id: str) -> dict[str, Any]:
+    """Cancel one managed agent task (gate handlers call this)."""
     manager.recover_expired()
     record = manager.store.get_task(task_id) if task_id.startswith(TASK_PREFIX) else None
     if record is None:
-        raise HTTPException(404, "Agent task not found")
+        raise ValueError("Agent task not found")
     return await manager.stop(record)
+
+
+@router.post("/sessions/{session_id}/agent-tasks", status_code=202)
+async def submit_agent_task(
+    session_id: str,
+    body: AgentTaskRequest,
+    request: Request,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    _local_operator(request)
+    result = await invoke_gated_action(
+        "agent_task",
+        "submit",
+        {"session_id": session_id, **body.model_dump()},
+        idempotency_key=_gate_idempotency_key(request, idempotency_key),
+        approval_id=approval_id,
+    )
+    return _gate_record(result)
+
+
+@router.post("/tasks/{task_id}/cancel")
+async def cancel_agent_task(
+    task_id: str,
+    request: Request,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    _local_operator(request)
+    result = await invoke_gated_action(
+        "agent_task",
+        "cancel",
+        {"task_id": task_id},
+        idempotency_key=_gate_idempotency_key(request, idempotency_key),
+    )
+    return _gate_record(result)

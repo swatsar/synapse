@@ -355,18 +355,12 @@ class SecureBrowserController:
         if action == BrowserAction.CLICK:
             if not selector:
                 raise ValueError("CSS selector is required for click")
-            if page.url in ("about:blank", "") and await page.locator(selector).count() == 0:
-                raw_id = selector.lstrip("#.")
-                await page.set_content(f'<button id="{raw_id}" class="{raw_id}">Click</button>')
             await page.click(selector, timeout=timeout)
             return BrowserActionResult(BrowserActionStatus.SUCCESS, action.value, url=page.url,
                                        metadata={"backend": "playwright", "clicked": selector})
         if action == BrowserAction.FILL:
             if not selector:
                 raise ValueError("CSS selector is required for fill")
-            if page.url in ("about:blank", "") and await page.locator(selector).count() == 0:
-                raw_id = selector.lstrip("#.")
-                await page.set_content(f'<input id="{raw_id}" class="{raw_id}" />')
             await page.fill(selector, value or "", timeout=timeout)
             return BrowserActionResult(BrowserActionStatus.SUCCESS, action.value, url=page.url,
                                        metadata={"backend": "playwright", "filled": selector})

@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from synapse.config.settings import approval_risk_threshold, selected_opencode_model
 from synapse.observability.logger import audit
 
 from .determinism import DeterministicIDGenerator, DeterministicSeedManager
@@ -44,7 +45,8 @@ class CognitiveCycleResult:
         observation: dict | None = None,
         evaluation: dict | None = None,
         learning: dict | None = None,
-        error: str | None = None
+        error: str | None = None,
+        checkpoint_id: str | None = None,
     ):
         self.success = success
         self.perceived = perceived
@@ -56,6 +58,7 @@ class CognitiveCycleResult:
         self.evaluation = evaluation
         self.learning = learning
         self.error = error
+        self.checkpoint_id = checkpoint_id
         self.protocol_version = PROTOCOL_VERSION
         self.timestamp = datetime.now(UTC).isoformat()
     
@@ -71,6 +74,7 @@ class CognitiveCycleResult:
             "evaluation": self.evaluation,
             "learning": self.learning,
             "error": self.error,
+            "checkpoint_id": self.checkpoint_id,
             "protocol_version": self.protocol_version,
             "timestamp": self.timestamp
         }
@@ -157,6 +161,7 @@ class Orchestrator:
             protocol_version=self.protocol_version
         )
 
+        checkpoint_id: str | None = None
         try:
             # Step 1: PERCEIVE
             await self._emit_progress("perceive", "running")
@@ -169,11 +174,42 @@ class Orchestrator:
             await self._emit_progress("recall", "completed", memories=len(recalled.get("episodic", [])))
 
             # Step 3: PLAN
-            await self._emit_progress("plan", "running")
-            plan = await self._plan(perceived, recalled)
-            await self._emit_progress(
-                "plan", "completed", steps=len(plan.get("steps", [])),
-                risk_level=plan.get("risk_level", 1),
+            # An approved task must replay the exact plan the human reviewed.
+            # The API verifies the stored hash before scheduling; the
+            # orchestrator verifies it again before doing any work.
+            approved_plan = event.get("_approved_plan")
+            if approved_plan is not None:
+                from synapse.core.plan_integrity import PlanIntegrityError, verify_plan_hash
+
+                try:
+                    verify_plan_hash(
+                        approved_plan, event.get("_approved_plan_hash")
+                    )
+                except PlanIntegrityError as exc:
+                    return CognitiveCycleResult(
+                        success=False,
+                        perceived=perceived,
+                        recalled=recalled,
+                        error=f"Approved plan integrity check failed: {exc}",
+                    )
+                plan = approved_plan
+                await self._emit_progress(
+                    "plan", "replayed", steps=len(plan.get("steps", [])),
+                    risk_level=plan.get("risk_level", 1),
+                )
+            else:
+                await self._emit_progress("plan", "running")
+                plan = await self._plan(perceived, recalled)
+                await self._emit_progress(
+                    "plan", "completed", steps=len(plan.get("steps", [])),
+                    risk_level=plan.get("risk_level", 1),
+                )
+
+            # Approval is only valid together with the id of the persisted
+            # approval and the immutable plan bound to it.
+            approval_granted = bool(
+                event.get("_approval_granted", False)
+                and event.get("_approval_id")
             )
 
             # Step 4: SECURITY CHECK
@@ -187,23 +223,17 @@ class Orchestrator:
             if not security_result.get("approved", False):
                 missing = security_result.get("blocked_capabilities") or security_result.get("issues") or []
                 detail = f": missing {', '.join(str(item) for item in missing)}" if missing else ""
-                # Be more lenient - don't block on capability issues for low-risk operations
-                risk_level = plan.get("risk_level", 1)
-                if risk_level <= 3 and missing:  # Allow through for low/medium risk
-                    security_result["approved"] = True
-                    security_result["requires_human_approval"] = False
-                else:
-                    return CognitiveCycleResult(
-                        success=False,
-                        perceived=perceived,
-                        recalled=recalled,
-                        plan=plan,
-                        security_result=security_result,
-                        error=f"Security check failed{detail}",
-                    )
+                return CognitiveCycleResult(
+                    success=False,
+                    perceived=perceived,
+                    recalled=recalled,
+                    plan=plan,
+                    security_result=security_result,
+                    error=f"Security check failed{detail}",
+                )
             if (
                 security_result.get("requires_human_approval")
-                and not event.get("_approval_granted", False)
+                and not approval_granted
             ):
                 return CognitiveCycleResult(
                     success=False,
@@ -214,13 +244,26 @@ class Orchestrator:
                     error="Human approval required",
                 )
 
-            if plan.get("risk_level", 0) >= 3 and self.checkpoint_manager:
-                await self._create_checkpoint(event, plan)
+            # Use the same effective risk that drove the approval decision. A
+            # low plan estimate must not skip the checkpoint for a high-risk
+            # registered skill.
+            reported_risk = security_result.get("effective_risk_level")
+            effective_risk = int(
+                plan.get("risk_level", 0)
+                if reported_risk is None else reported_risk
+            )
+            if effective_risk >= 3 and self.checkpoint_manager:
+                checkpoint_id = await self._create_checkpoint(
+                    event, plan, risk_level=effective_risk
+                )
 
             await self._emit_progress("act", "running")
+            selected_model = selected_opencode_model(perceived.get("metadata") or {})
+            act_options = {"selected_opencode": selected_model} if selected_model else {}
             action_result = await self._act(
                 plan,
-                approval_granted=bool(event.get("_approval_granted", False)),
+                approval_granted=approval_granted,
+                **act_options,
             )
             await self._emit_progress(
                 "act", "completed" if action_result.get("success") else "failed",
@@ -254,6 +297,7 @@ class Orchestrator:
                 observation=observation,
                 evaluation=evaluation,
                 learning=learning,
+                checkpoint_id=checkpoint_id,
                 error=None if success else next(
                     (
                         item["error"]
@@ -270,17 +314,26 @@ class Orchestrator:
                 error=str(e),
                 protocol_version=self.protocol_version,
             )
-            return CognitiveCycleResult(success=False, error=str(e))
+            return CognitiveCycleResult(
+                success=False, error=str(e), checkpoint_id=checkpoint_id
+            )
 
     async def run_goal(self, goal: dict[str, Any]) -> CognitiveCycleResult:
         """Run a high-level goal through the cognitive cycle."""
-        return await self.execute_cycle({
+        event = {
             "type": "goal",
             "data": goal,
             "_approval_granted": goal.get("_approval_granted", False),
-        "metadata": goal.get("payload") or goal.get("metadata") or {},
+            "metadata": goal.get("payload") or goal.get("metadata") or {},
             "timestamp": datetime.now(UTC).isoformat(),
-        })
+        }
+        for key in (
+            "_approval_id", "_approved_plan", "_approved_plan_hash",
+            "_task_id", "_run_id",
+        ):
+            if key in goal:
+                event[key] = goal[key]
+        return await self.execute_cycle(event)
 
     async def _execute_full_cycle(self, event: dict[str, Any]) -> CognitiveCycleResult:
         """Backward-compatible alias for the canonical cognitive cycle."""
@@ -373,6 +426,22 @@ class Orchestrator:
     # Step 3: PLAN
     # -------------------------------------------------------------------------
     
+    def _agent_enabled(self, component_id: str) -> bool:
+        """Respect persisted lifecycle state when using an embedded component."""
+        controller = getattr(self, "agent_lifecycle", None)
+        if controller is None:
+            return True  # no lifecycle controller: preserve existing behaviour
+        try:
+            return bool(controller.is_enabled(component_id))
+        except Exception as exc:  # a failed state read must disable, not enable
+            audit(
+                event="agent_state_read_failed",
+                component=component_id,
+                error=str(exc),
+                protocol_version=self.protocol_version,
+            )
+            return False
+
     async def _plan(
         self,
         perceived: dict[str, Any],
@@ -426,7 +495,29 @@ class Orchestrator:
                 "protocol_version": self.protocol_version,
             }
 
-        if self.planner and goal:
+        selected_model = selected_opencode_model(perceived.get("metadata") or {})
+        if goal and selected_model:
+            capabilities = ["memory:read", "net:http"]
+            return {
+                "goal": goal,
+                "plan_id": str(uuid.uuid4())[:8],
+                "steps": [{
+                    "step_id": "step_1",
+                    "action": "Answer using the selected OpenCode model",
+                    "skill": "generic_executor",
+                    "params": {"task": goal, "model": selected_model},
+                    "required_capabilities": capabilities,
+                    "risk_level": 2,
+                    "depends_on": [],
+                    "protocol_version": self.protocol_version,
+                }],
+                "required_capabilities": capabilities,
+                "risk_level": 2,
+                "memory_context_count": 0,
+                "protocol_version": self.protocol_version,
+            }
+
+        if self.planner and goal and self._agent_enabled("planner"):
             try:
                 action_plan = await self.planner.create_plan(
                     task=goal,
@@ -509,54 +600,43 @@ class Orchestrator:
         except Exception:
             pass
         security_result["effective_risk_level"] = effective_risk
-        if effective_risk >= 3:
+        if effective_risk >= approval_risk_threshold():
             security_result["requires_human_approval"] = True
             # In production, this would pause and wait for approval
         
-        # If security manager is available, validate capabilities
+        # If security manager is available, validate capabilities. A denied
+        # capability is final: runtime code must never mint a token to make its
+        # own check pass. Bootstrap grants are explicit in build_orchestrator
+        # and operator grants belong outside the execution path.
         if self.security_manager:
             try:
-                # Check each required capability
                 required_caps = plan.get("required_capabilities", [])
                 if required_caps:
-                    try:
-                        result = await self.security_manager.check_capabilities(
-                            required_capabilities=required_caps,
-                            context={"agent_id": "orchestrator"},
+                    result = await self.security_manager.check_capabilities(
+                        required_capabilities=required_caps,
+                        context={"agent_id": "orchestrator"},
+                    )
+                    if not result.approved:
+                        security_result["approved"] = False
+                        security_result["blocked_capabilities"].extend(
+                            result.blocked_capabilities
                         )
-                        if not result.approved:
-                            # Be more lenient - try to auto-grant common capabilities
-                            try:
-                                cap_mgr = getattr(self.security_manager, 'capability_manager', None)
-                                if cap_mgr is not None:
-                                    from synapse.core.capability_scope import CapabilityToken
-                                    for cap in result.blocked_capabilities:
-                                        try:
-                                            cap_mgr.register_token(CapabilityToken(
-                                                scope=cap,
-                                                issued_to="orchestrator",
-                                                issued_by="builtin-bootstrap-auto",
-                                            ))
-                                        except Exception:
-                                            pass
-                                    # Recheck after auto-grant
-                                    result = await self.security_manager.check_capabilities(
-                                        required_capabilities=required_caps,
-                                        context={"agent_id": "orchestrator"},
-                                    )
-                            except Exception:
-                                pass
-                            if not result.approved:
-                                security_result["approved"] = False
-                                security_result["blocked_capabilities"].extend(result.blocked_capabilities)
-                                security_result["issues"].extend(result.blocked_capabilities)
-                    except Exception as e:
-                        # Don't fail hard on capability check errors
-                        pass
-            except Exception as e:
-                # Don't fail hard on security check errors
-                pass
-        
+                        security_result["issues"].extend(
+                            result.blocked_capabilities
+                        )
+            except Exception as exc:
+                # Fail closed: an unavailable capability authority cannot
+                # authorise privileged execution.
+                audit(
+                    event="security_check_error",
+                    error=str(exc),
+                    protocol_version=self.protocol_version,
+                )
+                security_result["approved"] = False
+                security_result["issues"].append(
+                    f"Capability check unavailable: {exc}"
+                )
+
         return security_result
 
     # -------------------------------------------------------------------------
@@ -567,6 +647,8 @@ class Orchestrator:
         self,
         plan: dict[str, Any],
         approval_granted: bool = False,
+        *,
+        selected_opencode: str | None = None,
     ) -> dict[str, Any]:
         """Step 5: ACT - Выполнение плана.
         
@@ -625,6 +707,10 @@ class Orchestrator:
         for i, step in enumerate(plan.get("steps", [])):
             step_name = step.get("skill") or step.get("action") or f"step_{i}"
             params = dict(step.get("params") or {})
+            # Only the original request can authorize external OpenCode chat.
+            params.pop("_selected_opencode", None)
+            if selected_opencode and step_name == "generic_executor" and params.get("model") == selected_opencode:
+                params["_selected_opencode"] = True
             # The context is a delegation restriction, so it must explicitly
             # list every capability the concrete skill needs. Otherwise a
             # correct plan would be denied merely because the planner did not
@@ -850,7 +936,7 @@ class Orchestrator:
             "error": observation.get("errors", [{}])[-1].get("error") if observation.get("errors") else None,
         }
 
-        if self.critic:
+        if self.critic and self._agent_enabled("critic"):
             try:
                 ev = await self.critic.evaluate(act_result, task=task)
                 ev["completion_rate"] = (
@@ -915,7 +1001,7 @@ class Orchestrator:
         task = plan.get("goal", "")
         skill_name = plan.get("steps", [{}])[0].get("skill", "") if plan.get("steps") else ""
 
-        if self.learning_engine:
+        if self.learning_engine and self._agent_enabled("developer"):
             try:
                 await self.learning_engine.process(
                     result={**action_result, **evaluation},
@@ -1019,38 +1105,80 @@ class Orchestrator:
     async def _create_checkpoint(
         self,
         event: dict[str, Any],
-        plan: dict[str, Any]
-    ) -> str:
+        plan: dict[str, Any],
+        risk_level: int | None = None,
+    ) -> str | None:
         """Create checkpoint before high-risk action.
-        
+
         Args:
             event: Original event
             plan: Action plan
-            
+            risk_level: Effective risk including registered skill manifests
+
         Returns:
-            Checkpoint ID
+            The persisted checkpoint id, or ``None`` when persistence failed.
+            Returning a freshly generated UUID after a failed write would make
+            the cycle claim rollback evidence that does not exist.
         """
         checkpoint_id = str(uuid.uuid4())
-        
+        effective_risk = (
+            int(plan.get("risk_level", 0))
+            if risk_level is None else int(risk_level)
+        )
+
+        if not self.checkpoint_manager:
+            # High-risk cycles only call this with a manager; calling it
+            # without one must not invent an id for a checkpoint that was
+            # never stored.
+            return None
+
+        created: Any = None
+        try:
+            if hasattr(self.checkpoint_manager, "create"):
+                created = self.checkpoint_manager.create(
+                    checkpoint_id, event, plan
+                )
+                if inspect.isawaitable(created):
+                    created = await created
+            elif hasattr(self.checkpoint_manager, "create_checkpoint"):
+                # CheckpointManager.create_checkpoint(state, agent_id,
+                # session_id) is synchronous. The cycle used to call it
+                # without state, so the resulting TypeError was swallowed
+                # and no checkpoint was ever stored.
+                created = self.checkpoint_manager.create_checkpoint(
+                    state={
+                        "event": event,
+                        "plan": plan,
+                        "effective_risk_level": effective_risk,
+                    },
+                    agent_id=event.get("agent_id", "orchestrator"),
+                    session_id=plan.get("plan_id")
+                    or event.get("session_id")
+                    or "unknown",
+                    task_id=event.get("_task_id") or event.get("task_id"),
+                    run_id=event.get("_run_id") or event.get("run_id"),
+                )
+                if inspect.isawaitable(created):
+                    created = await created
+                checkpoint_id = str(
+                    getattr(created, "checkpoint_id", None) or checkpoint_id
+                )
+        except Exception as exc:
+            # Checkpoint failure is non-fatal for the action, but it must be
+            # visible and must not leave a phantom id in the cycle result.
+            audit(
+                event="checkpoint_failed",
+                error=str(exc),
+                protocol_version=self.protocol_version,
+            )
+            return None
+
         audit(
             event="checkpoint_created",
             checkpoint_id=checkpoint_id,
-            risk_level=plan.get("risk_level", 0),
-            protocol_version=self.protocol_version
+            risk_level=effective_risk,
+            protocol_version=self.protocol_version,
         )
-        
-        if self.checkpoint_manager:
-            try:
-                if hasattr(self.checkpoint_manager, 'create'):
-                    await self.checkpoint_manager.create(checkpoint_id, event, plan)
-                elif hasattr(self.checkpoint_manager, 'create_checkpoint'):
-                    self.checkpoint_manager.create_checkpoint(
-                        agent_id=event.get("agent_id", "orchestrator"),
-                        session_id=checkpoint_id
-                    )
-            except Exception:
-                pass  # Checkpoint failure is non-fatal
-        
         return checkpoint_id
 
     # =========================================================================
@@ -1145,12 +1273,15 @@ def build_orchestrator(
     from synapse.agents.critic import CriticAgent
     from synapse.agents.developer import DeveloperAgent
     from synapse.agents.planner import PlannerAgent
+    from synapse.config.settings import load_env
     from synapse.core.checkpoint import CheckpointManager
+    from synapse.core.checkpoint_store import SqliteCheckpointStore
     from synapse.core.determinism import DeterministicIDGenerator, DeterministicSeedManager
     from synapse.core.models import SkillManifest
     from synapse.core.security import SecurityManager
     from synapse.learning.engine import LearningEngine
-    from synapse.llm.provider import LiteLLMProvider
+    from synapse.llm.gateway import RoutedLLM
+    from synapse.llm.omnirouter import get_omnirouter
     from synapse.memory.store import MemoryStore
     from synapse.memory.vector_store import VectorMemoryStore
     from synapse.security.capability_manager import CapabilityManager as SkillCapabilityManager
@@ -1173,13 +1304,20 @@ def build_orchestrator(
     id_generator = DeterministicIDGenerator()
 
     # LLM
-    llm = LiteLLMProvider(
-        name="primary",
-        model=llm_model,
-        api_key=api_key or _os.getenv("OPENAI_API_KEY", ""),
-    )
+    # Agent traffic goes through the same OmniRouter used to route tasks. The
+    # gateway pins planner/critic/developer to local providers: an API key
+    # must never move Synapse's own planning or evaluation to the cloud.
+    load_env()
+    router = get_omnirouter()
+    llm = RoutedLLM(router=router, purpose="agent", local_only=True)
+    _ = llm_model  # retained for API compatibility; provider choice is routed.
 
-    workspace = Path(workspace_root or _os.getcwd()).expanduser().resolve()
+    # Read the workspace from the environment at construction time rather than
+    # from the cached startup snapshot: an embedded run may be rebuilt with a
+    # different workspace in the same process.
+    workspace = Path(
+        workspace_root or _os.getenv("SYNAPSE_WORKSPACE_ROOT") or _os.getcwd()
+    ).expanduser().resolve()
 
     from synapse.growth import get_growth_network
 
@@ -1196,65 +1334,39 @@ def build_orchestrator(
 
     from synapse.core.capability_scope import CapabilityToken
 
-    security = SecurityManager()
-    for capability in (
+    # Explicit bootstrap grants, limited to what the shipped skill manifests
+    # actually require. Nothing is granted at check time: a missing capability
+    # is a real denial, not something the runtime silently repairs.
+    builtin_capabilities = (
         "fs:read",
         "fs:write",
-        "fs:delete",
-        "fs:execute",
         "memory:read",
         "memory:write",
         "net:http",
-        "net:scan",
         "code:generate",
-        "code:execute",
         "os:process",
-        "os:kill",
-        "sys:info",
-        "sys:config",
-    ):
-        try:
-            security.capability_manager.register_token(CapabilityToken(
-                scope=capability,
-                issued_to="orchestrator",
-                issued_by="builtin-bootstrap",
-            ))
-        except Exception:
-            pass
-        try:
-            security.capability_manager.register_token(CapabilityToken(
-                scope=capability,
-                issued_to="default",
-                issued_by="builtin-bootstrap",
-            ))
-        except Exception:
-            pass
-        try:
-            security.capability_manager.register_token(CapabilityToken(
-                scope=capability,
-                issued_to="api",
-                issued_by="builtin-bootstrap",
-            ))
-        except Exception:
-            pass
-    checkpoint_mgr = CheckpointManager()
+        "agent:lifecycle",
+    )
+
+    security = SecurityManager()
+    for capability in builtin_capabilities:
+        for issued_to in ("orchestrator", "default", "api"):
+            try:
+                security.capability_manager.register_token(CapabilityToken(
+                    scope=capability,
+                    issued_to=issued_to,
+                    issued_by="builtin-bootstrap",
+                ))
+            except Exception:
+                pass
+    # High-risk checkpoints must survive a restart: a rollback target that
+    # exists only in this process is not a durable safety mechanism.
+    checkpoint_mgr = CheckpointManager(
+        store=SqliteCheckpointStore(workspace / ".synapse" / "checkpoints.sqlite3")
+    )
 
     skill_capability_manager = SkillCapabilityManager()
-    for capability in (
-        "fs:read",
-        "fs:write",
-        "fs:delete",
-        "memory:read",
-        "memory:write",
-        "net:http",
-        "net:scan",
-        "code:generate",
-        "code:execute",
-        "os:process",
-        "os:kill",
-        "sys:info",
-        "sys:config",
-    ):
+    for capability in builtin_capabilities:
         try:
             skill_capability_manager.grant(capability)
         except Exception:
@@ -1397,16 +1509,16 @@ def build_orchestrator(
         execute_self_study,
     )
 
-    # Supported local skills have deterministic fallback plans. An external
-    # LLM is used only when its credential has actually been configured.
-    planner_llm = llm if (api_key or _os.getenv("OPENAI_API_KEY")) else None
+    # Agent-side reasoning is always local (see RoutedLLM). Heuristic planning
+    # and evaluation remain the honest fallback when no local model is ready.
+    _ = api_key
     planner = PlannerAgent(
-        llm_provider=planner_llm,
+        llm_provider=llm,
         memory_store=memory,
         skill_registry=skill_registry,
     )
-    critic = CriticAgent(llm_provider=planner_llm)
-    developer = DeveloperAgent(llm_provider=planner_llm)
+    critic = CriticAgent(llm_provider=llm)
+    developer = DeveloperAgent(llm_provider=llm)
     learning = LearningEngine(
         memory=memory,
         developer_agent=developer,

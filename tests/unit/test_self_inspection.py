@@ -36,6 +36,16 @@ async def test_planner_routes_self_study_to_self_inspection():
 
 
 @pytest.mark.asyncio
+async def test_planner_routes_environment_improvement_question_to_self_inspection():
+    """The user's 'что можешь улучшить и какие ошибки сейчас есть в окружении?'
+    must route to self_inspection (truthful env/growth report), not refusal-prone LLM."""
+    planner = PlannerAgent()
+    task = "Что ты можешь улучшить и какие ошибки сейчас есть в этом окружении?"
+    plan = await planner.create_plan(task=task)
+    assert [step.skill for step in plan.steps] == ["self_inspection"]
+
+
+@pytest.mark.asyncio
 async def test_orchestrator_enforces_self_inspection_without_planner():
     """A missing/failing planner must not turn self-inspection into generic chat."""
     from synapse.core.determinism import (

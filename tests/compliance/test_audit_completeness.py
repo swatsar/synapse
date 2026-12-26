@@ -22,6 +22,9 @@ class TestSecurityDecisionsLogged:
         from synapse.core.models import ExecutionContext, ResourceLimits
         
         manager = CapabilityManager()
+        # A context capability is a delegation restriction only: the manager
+        # must also hold an explicit grant.
+        manager.grant("fs:read:/workspace/**")
         context = ExecutionContext(
             session_id="test",
             agent_id="test",

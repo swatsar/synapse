@@ -1,0 +1,2 @@
+# Research protocols are verified byte-for-byte before training on Windows and Linux.
+docs/models/phase1[0-4]-*.md text eol=lf

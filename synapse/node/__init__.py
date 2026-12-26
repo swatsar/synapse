@@ -1,15 +1,3 @@
-"""
-Local Execution Node Module
-"""
+"""Synapse Node Runtime — first remote execution vertical slice."""
 
-from synapse.node.node_api import NodeAPI
-from synapse.node.node_config import NodeConfig
-from synapse.node.node_runtime import ExecutionNode
-from synapse.node.node_security import NodeSecurity
-
-__all__ = [
-    'ExecutionNode',
-    'NodeAPI',
-    'NodeConfig',
-    'NodeSecurity'
-]
+PROTOCOL_VERSION = "1.0"

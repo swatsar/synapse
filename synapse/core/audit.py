@@ -5,7 +5,7 @@ Audit Log for security events
 import hashlib
 import json
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -70,7 +70,7 @@ class AuditLogger:
         entry_id = self._log.log(event_type="action", data=data)
         
         # Add to hash chain for integrity
-        self._update_hash_chain(entry_id, data)
+        self._update_hash_chain()
         
         return entry_id
     
@@ -81,7 +81,7 @@ class AuditLogger:
     ) -> str:
         """Log a generic event"""
         entry_id = self._log.log(event_type=event_type, data=data)
-        self._update_hash_chain(entry_id, data)
+        self._update_hash_chain()
         return entry_id
     
     def get_entries(self, event_type: str | None = None) -> list[AuditEntry]:
@@ -93,16 +93,29 @@ class AuditLogger:
         return self._hash_chain.copy()
     
     def verify_integrity(self) -> bool:
-        """Verify the integrity of the audit log"""
+        """Recompute the chain over all recorded entry fields."""
+        entries = self._log.get_entries()
+        if len(entries) != len(self._hash_chain):
+            return False
+        previous = "0" * 64
+        for entry, expected in zip(entries, self._hash_chain):
+            try:
+                previous = self._entry_hash(previous, entry)
+            except (TypeError, ValueError):
+                return False
+            if previous != expected:
+                return False
         return True
-    
-    def _update_hash_chain(self, entry_id: str, data: dict[str, Any]):
-        """Update the hash chain with new entry"""
-        prev_hash = self._hash_chain[-1] if self._hash_chain else "0" * 64
-        combined = f"{prev_hash}:{entry_id}:{json.dumps(data, sort_keys=True)}"
-        new_hash = hashlib.sha256(combined.encode()).hexdigest()
-        self._hash_chain.append(new_hash)
-    
+
+    @staticmethod
+    def _entry_hash(previous: str, entry: AuditEntry) -> str:
+        canonical = json.dumps(asdict(entry), sort_keys=True)
+        return hashlib.sha256(f"{previous}:{canonical}".encode()).hexdigest()
+
+    def _update_hash_chain(self) -> None:
+        previous = self._hash_chain[-1] if self._hash_chain else "0" * 64
+        self._hash_chain.append(self._entry_hash(previous, self._log.get_entries()[-1]))
+
     def export(self) -> dict[str, Any]:
         """Export audit log as dictionary"""
         return {
@@ -117,7 +130,7 @@ class AuditLogger:
                 }
                 for e in self._log.get_entries()
             ],
-            "hash_chain": self._hash_chain,
+            "hash_chain": self.get_hash_chain(),
             "protocol_version": self.PROTOCOL_VERSION
         }
 

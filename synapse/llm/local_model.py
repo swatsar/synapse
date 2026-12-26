@@ -130,10 +130,23 @@ class LocalTransformersProvider:
         self._tokenizer, self._model = tokenizer, model
         return tokenizer, model
 
-    def _generate_sync(self, prompt: str, max_new_tokens: int = 2048) -> dict[str, Any]:
+    def load_required_adapter(self) -> tuple[Any, Any]:
+        """Load an evaluation model and reject fallback to the base weights."""
+        if self.adapter_path is None:
+            raise LocalModelUnavailable("evaluation requires an adapter")
+        tokenizer, model = self._load()
+        if not self.adapter_applied:
+            reason = self.adapter_error or "adapter was not applied"
+            raise LocalModelUnavailable(f"required adapter could not be loaded: {reason}")
+        return tokenizer, model
+
+    def _generate_sync(
+        self, prompt: str, max_new_tokens: int = 2048,
+        *, enable_thinking: bool | None = None,
+    ) -> dict[str, Any]:
         import torch
         tokenizer, model = self._load()
-        text = self._format_prompt(tokenizer, prompt)
+        text = self._format_prompt(tokenizer, prompt, enable_thinking=enable_thinking)
         inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=4096)
         inputs = {key: value.to(self.device) for key, value in inputs.items()}
         with torch.inference_mode():
@@ -157,13 +170,13 @@ class LocalTransformersProvider:
             "finish_reason": finish_reason,
             "truncated": finish_reason == "length",
             "adapter_path": str(self.adapter_path) if self.adapter_path else None,
-            "adapter_applied": self._adapter_applied,
-            "adapter_error": self._adapter_error,
+            "adapter_applied": self.adapter_applied,
+            "adapter_error": self.adapter_error,
             "usage": {"input_tokens": int(inputs["input_ids"].shape[1]), "output_tokens": output_tokens},
         }
 
     @staticmethod
-    def _format_prompt(tokenizer: Any, prompt: str) -> str:
+    def _format_prompt(tokenizer: Any, prompt: str, *, enable_thinking: bool | None = None) -> str:
         """Use the instruct chat template when the checkpoint ships one.
 
         Raw completion prompts make instruct models ramble until the token cap
@@ -177,12 +190,11 @@ class LocalTransformersProvider:
             {"role": "system", "content": _SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
         ]
+        kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
+        if enable_thinking is not None:
+            kwargs["enable_thinking"] = enable_thinking
         try:
-            return tokenizer.apply_chat_template(
-                messages,
-                tokenize=False,
-                add_generation_prompt=True,
-            )
+            return tokenizer.apply_chat_template(messages, **kwargs)
         except (TypeError, ValueError, AttributeError):
             # Some older templates reject the system role; keep the user turn
             # rather than failing inference entirely.
@@ -202,6 +214,29 @@ class LocalTransformersProvider:
             return await asyncio.to_thread(
                 self._generate_sync, prompt, int(kwargs.get("max_new_tokens", 2048))
             )
+
+    async def complete(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
+        """Uniform provider-interface alias for :meth:`generate`.
+
+        Several callers (and earlier ad-hoc checks) expect a `complete(prompt)`
+        method name; keep a single implementation so provider interfaces match.
+        """
+        return await self.generate(prompt, **kwargs)
+
+    @property
+    def adapter_applied(self) -> bool:
+        """True only after a promoted adapter was actually loaded for inference.
+
+        Canonical adapter state is exposed by :func:`adapter_status`
+        (`applied`); this property and `adapter_applied` in generate output read
+        the same `_adapter_applied`. Base weights are never edited.
+        """
+        return bool(self._adapter_applied)
+
+    @property
+    def adapter_error(self) -> str | None:
+        """Last adapter-loading error, if any; None when applied cleanly."""
+        return self._adapter_error
 
 
 _PROVIDER_CACHE: dict[tuple[str, str, str], LocalTransformersProvider] = {}
@@ -263,9 +298,12 @@ def adapter_status(model_path: str | Path) -> dict[str, Any]:
     """Report which promoted adapter inference will use for a checkpoint.
 
     This never loads weights. When a provider for the checkpoint is already
-    cached, its real load result (``adapter_applied``/``adapter_error``) is
-    returned; otherwise the discovered adapter is reported as selected and
-    pending the next inference.
+    cached, that provider is authoritative: ``adapter_path`` is the adapter it
+    actually loaded, and ``applied``/``error`` mirror its public properties.
+    ``selected_adapter_path`` is what discovery would pick on the next provider
+    reload, and ``pending_reload`` flags a difference between the two. Without
+    a cached provider, discovery is the best available answer and ``applied``
+    stays False.
     """
     resolved = str(Path(model_path).expanduser().resolve())
     selected = discover_promoted_adapter(resolved)
@@ -275,14 +313,21 @@ def adapter_status(model_path: str | Path) -> dict[str, Any]:
             if cached_path == resolved:
                 loaded = provider
                 break
+    actual = loaded.adapter_path if loaded is not None else selected
     return {
         "base_model_path": resolved,
-        "adapter_path": str(selected) if selected else None,
-        "adapter_name": selected.name if selected else None,
+        "adapter_path": str(actual) if actual else None,
+        "adapter_name": actual.name if actual else None,
         "selected": selected is not None,
+        "selected_adapter_path": str(selected) if selected else None,
+        "pending_reload": bool(
+            loaded is not None
+            and selected is not None
+            and loaded.adapter_path != selected
+        ),
         "loaded": loaded is not None,
-        "applied": bool(loaded is not None and loaded._adapter_applied),
-        "error": loaded._adapter_error if loaded is not None else None,
+        "applied": bool(loaded is not None and loaded.adapter_applied),
+        "error": loaded.adapter_error if loaded is not None else None,
         "protocol_version": PROTOCOL_VERSION,
     }
 

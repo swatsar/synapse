@@ -37,6 +37,9 @@ def is_self_inspection_request(task_lower: str) -> bool:
         "что улучшить в тебе", "твои слабые места", "твои недостатки",
         "твои ошибки", "как ты развиваешься", "как ты обучаешься",
         "твой рост", "твоя сеть роста", "как тебе улучшиться",
+        "что ты можешь улучшить", "можешь улучшить",
+        "ошибки окружения", "ошибки среды", "ошибки в окружении",
+        "что можно улучшить в приложении",
         "что ты узнал", "что ты узнала", "чему ты научился",
         "чему ты научилась", "чему научился", "чему научилась",
         "что ты выучил", "что ты выучила", "что ты запомнил",
@@ -214,7 +217,9 @@ class PlannerAgent:
         if self._match_self_inspection_request(task.lower()):
             steps = self._plan_heuristic(task, context)
         elif self.llm:
-            steps = await self._plan_with_llm(task, memory_context, available)
+            steps = await self._plan_with_llm(
+                task, memory_context, available, context=context,
+            )
         else:
             steps = self._plan_heuristic(task, context)
 
@@ -275,6 +280,7 @@ class PlannerAgent:
         task: str,
         memory_context: list[dict],
         available_skills: list[str],
+        context: dict | None = None,
     ) -> list[ActionStep]:
         """Use LLM to decompose task into steps."""
         memory_text = "\n".join(
@@ -305,10 +311,13 @@ class PlannerAgent:
                     risk_level=int(s.get("risk_level", 1)),
                     depends_on=s.get("depends_on", []),
                 ))
-            return steps if steps else self._plan_heuristic(task)
+            return steps if steps else self._plan_heuristic(task, context)
         except (json.JSONDecodeError, RuntimeError, ValueError, TypeError) as e:
             logger.warning("LLM planning failed: %s", e)
-            return self._plan_heuristic(task)
+            # The heuristic must receive the same context as the LLM path;
+            # dropping it would lose explicitly supplied parameters such as a
+            # requested file path and turn a precise task into a guess.
+            return self._plan_heuristic(task, context)
 
     def _plan_heuristic(
         self, task: str, context: dict | None = None,
@@ -317,12 +326,21 @@ class PlannerAgent:
         t = task.lower()
         steps: list[ActionStep] = []
         payload = ((context or {}).get("perceived") or {}).get("metadata") or {}
-        agent_request = payload.get("executor") or self._match_agent_request(t)
-        self_inspection_request = (
-            not agent_request and self._match_self_inspection_request(t)
-        )
+        # `selected_agent` = external agent chosen in the UI (payload.executor).
+        # `matched_agent` = explicit in-text delegation ("передай codex ...").
+        selected_agent = payload.get("executor")
+        matched_agent = self._match_agent_request(t)
+        agent_request = selected_agent or matched_agent
+        # A *selected* external agent does NOT disable Synapse's own self-improvement.
+        # Self-inspection / self-study are Synapse's own read-only skills; routing
+        # them to an external sandboxed agent made Synapse "unable to improve
+        # itself because of the environment policy". Only EXPLICIT in-text
+        # delegation to an external agent keeps priority over self-inspection.
+        # The weight-change boundary (no_self_modification, local_executor) is NOT
+        # weakened; verified learning via learning_loop remains allowed.
+        self_inspection_request = not matched_agent and self._match_self_inspection_request(t)
         self_study_request = (
-            not agent_request
+            not matched_agent
             and not self_inspection_request
             and self._match_self_study_request(t)
         )
@@ -393,26 +411,21 @@ class PlannerAgent:
             ))
             return steps
 
-        # Delegate to an installed external coding agent (Claude Code / Codex)
-        # when the user asks to interact with them or hand the task over.
+        # A selected external agent (Codex CLI / Claude Code) is an executor choice,
+        # not a veto on Synapse's own self-improvement. Normalize it once.
+        ext_agent = None
         if agent_request:
-            agent_id = str(agent_request)
-            if agent_id.startswith("agent:"):
-                agent_id = agent_id.split(":", 1)[1]
-            if agent_id in {"codex", "claude_code"}:
-                step_params: dict[str, Any] = {"agent": agent_id, "task": task}
-                model = payload.get("model")
-                if isinstance(model, str) and model.strip() and not str(model).startswith(("llama", "codellama")):
-                    step_params["model"] = model.strip()
-                steps.append(ActionStep(
-                    step_id="step_1", action=f"Delegate task to external agent {agent_id}", skill="external_agent",
-                    params=step_params,
-                    required_capabilities=["fs:read", "os:process"], risk_level=2,
-                ))
-                return steps
+            ext_agent = str(agent_request)
+            if ext_agent.startswith("agent:"):
+                ext_agent = ext_agent.split(":", 1)[1]
+            ext_agent = ext_agent if ext_agent in {"codex", "claude_code"} else None
 
-        # Chat-driven learning loop: teach the local model a topic through the
-        # verified generate → snapshot → LoRA cycle while holdout improves.
+        # Chat-driven learning loop: teach the local model (Qwen) a topic through the
+        # verified generate → snapshot → LoRA cycle while holdout improves. This is
+        # NOT blocked by selecting an external agent; verified training on Synapse's
+        # own model is a real capability, and the selected agent may act as teacher.
+        # Base weights are never edited live; the no_self_modification boundary and
+        # RegressionGuardian/promotion gates still apply.
         learning_topic = self._match_learning_request(t)
         if learning_topic is not None:
             learning_params = {
@@ -422,10 +435,26 @@ class PlannerAgent:
             }
             if payload.get("teacher"):
                 learning_params["teacher"] = str(payload["teacher"])
+            elif ext_agent:
+                learning_params["teacher"] = ext_agent
             steps.append(ActionStep(
                 step_id="step_1", action=f"Run learning loop for topic '{learning_topic}'", skill="learning_loop",
                 params=learning_params,
                 required_capabilities=["memory:read", "fs:read", "fs:write"], risk_level=2,
+            ))
+            return steps
+
+        # Delegate to an installed external coding agent (Claude Code / Codex)
+        # when the user asks to interact with them or hand the task over.
+        if ext_agent:
+            step_params: dict[str, Any] = {"agent": ext_agent, "task": task}
+            model = payload.get("model")
+            if isinstance(model, str) and model.strip() and not str(model).startswith(("llama", "codellama")):
+                step_params["model"] = model.strip()
+            steps.append(ActionStep(
+                step_id="step_1", action=f"Delegate task to external agent {ext_agent}", skill="external_agent",
+                params=step_params,
+                required_capabilities=["fs:read", "os:process"], risk_level=2,
             ))
             return steps
 
@@ -498,14 +527,18 @@ class PlannerAgent:
             "кодекс": "codex",
             "codex": "codex",
         }
-        cues = (
-            "подключи", "запусти", "спроси", "попроси", "через", "передай",
-            "connect", "run", "ask", "delegate", "use", "интерфейс",
+        # Russian cues are stems/forms where substring matching is intentional
+        # ("запусти" must also catch "запустить"). English cues are matched as
+        # whole words: "runtime" is not "run", "user" is not "use" and "task"
+        # is not "ask".
+        cues = ("подключи", "запусти", "спроси", "попроси", "через", "передай")
+        english_cues = re.compile(
+            r"(?<![a-z0-9_])(?:connect|run|ask|delegate|use)(?![a-z0-9_])"
         )
         for name, agent_id in agent_names.items():
             if name not in task_lower:
                 continue
-            if any(cue in task_lower for cue in cues):
+            if any(cue in task_lower for cue in cues) or english_cues.search(task_lower):
                 return agent_id
         if any(k in task_lower for k in ("внешний агент", "external agent", "внешнего агента")):
             return "codex"
@@ -577,11 +610,33 @@ class PlannerAgent:
         )
         if not (imperative or contextual):
             return None
-        for cue in ("меня", "me", "модель", "model", "себя"):
-            task_lower = task_lower.replace(cue, " ", 1)
+        # "давай обсудим обучение" is a discussion, not an instruction to
+        # start a training run. The contextual "давай" must not turn a topic
+        # mention into a costly learning loop.
+        if re.match(r"^(?:давай\s+)?(?:обсудим|поговорим|пообсуждаем)\b", head):
+            return None
+        # Take the text after the first learning verb. Substring replacement
+        # used to corrupt real words ("learn memory management" -> "mory
+        # management" because "memory" contains "me") and removed the subject
+        # in "teach me model evaluation". Only a leading pronoun is filler.
+        match = re.search(
+            r"(научи|обучи|выучи|научись|потренируй|обучение|teach|learn|train)"
+            r"[ingа-яё]*\s*",
+            head,
+        )
+        if match is None:
+            return "общий диалог"
+        # "please explain learning rate" / "describe training pipeline" are
+        # questions about a noun, not instructions. English gerunds are not
+        # accepted as the learning verb; "learn rust" and "train on X" are.
+        if match.group(1) in {"learn", "train", "teach"} and match.group(0).lstrip().startswith(
+            match.group(1) + "ing"
+        ):
+            return None
         topic = re.sub(
-            r"(научи|обучи|выучи|научись|потренируй|обучение|teach|learn|train)[ingа-яё]*\s*",
-            " ", task_lower, count=1,
+            r"^(?:меня|себя|me)\b[,\s]*",
+            "",
+            head[match.end():].lstrip(" \t\n,"),
         ).strip(" :,.!?\"'")
         return topic if topic else "общий диалог"
 

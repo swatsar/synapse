@@ -5,14 +5,19 @@ Two rhythms run without operator input:
 * **Consolidation** — every ``SYNAPSE_AUTONOMY_CONSOLIDATE_EVENTS`` learned
   paths the network runs a sleep-like pass: decay, prune, recompute hubs. This
   is the forgetting/consolidation half of the mycelial + brain model.
-* **Self-training** — when enough *verified* experience has accumulated and the
+* **Self-training** - when enough *verified* experience has accumulated and the
   cooldown has elapsed, a real LoRA training run is executed on the downloaded
   checkpoint. The promotion gate still decides whether the adapter is kept, so
   autonomous training cannot silently replace a better model.
+* **Learning reflection** - the durable learning ledger/curriculum is refreshed
+  from verified experience (external teachers, local model, grounded
+  self-study) and reflected into cognitive memory. Bounded local practice is
+  opt-in via ``SYNAPSE_AUTONOMY_LOCAL_PRACTICE=1`` and never trains weights.
 
-Training is skipped under pytest and can be disabled with
-``SYNAPSE_AUTONOMY_AUTO_TRAIN=0``. Every decision and outcome is persisted in
-``.synapse/autonomy_state.json`` and exposed through ``/growth/autonomy``.
+Training/reflection are skipped under pytest and can be disabled with
+``SYNAPSE_AUTONOMY_AUTO_TRAIN=0`` / ``SYNAPSE_AUTONOMY_LEARNING_CYCLE=0``.
+Every decision and outcome is persisted in ``.synapse/autonomy_state.json`` and
+exposed through ``/growth/autonomy``.
 """
 from __future__ import annotations
 
@@ -69,6 +74,17 @@ _STUDY_STATE_KEYS = (
     "last_self_study_attempt",
     "last_self_study_result",
 )
+_LEARNING_STATE_KEYS = (
+    "last_learning_cycle_at",
+    "last_learning_cycle_attempt",
+    "last_learning_cycle_result",
+    "last_learning_cycle_verified_examples",
+)
+_PRACTICE_STATE_KEYS = (
+    "last_local_practice_at",
+    "last_local_practice_attempt",
+    "last_local_practice_result",
+)
 
 
 class AutonomyLoop:
@@ -121,8 +137,38 @@ class AutonomyLoop:
             os.getenv("SYNAPSE_AUTONOMY_AUTO_TRAIN", "1").strip() != "0"
             and "pytest" not in sys.modules
         )
+        # Learning reflection is cheap (SQLite ledger + curriculum + memory
+        # summary) and runs by default outside pytest. Bounded local practice is
+        # an explicit operator opt-in because real inference can be expensive.
+        self.learning_cycle_enabled = (
+            os.getenv("SYNAPSE_AUTONOMY_LEARNING_CYCLE", "1").strip() != "0"
+            and "pytest" not in sys.modules
+        )
+        self.learning_cycle_cooldown = max(
+            60.0, _env_float("SYNAPSE_AUTONOMY_LEARNING_CYCLE_COOLDOWN", 900.0)
+        )
+        self.learning_cycle_max_items = max(
+            1,
+            min(_env_int("SYNAPSE_AUTONOMY_LEARNING_CYCLE_MAX_ITEMS", 200), 500),
+        )
+        self.local_practice_enabled = (
+            os.getenv("SYNAPSE_AUTONOMY_LOCAL_PRACTICE", "0").strip().lower()
+            in {"1", "true", "yes", "on"}
+            and "pytest" not in sys.modules
+        )
+        self.local_practice_limit = max(
+            1, min(_env_int("SYNAPSE_AUTONOMY_LOCAL_PRACTICE_LIMIT", 1), 3)
+        )
+        self.local_practice_max_tokens = max(
+            64,
+            min(_env_int("SYNAPSE_AUTONOMY_LOCAL_PRACTICE_MAX_TOKENS", 256), 1024),
+        )
+        self.local_practice_cooldown = max(
+            60.0, _env_float("SYNAPSE_AUTONOMY_LOCAL_PRACTICE_COOLDOWN", 3600.0)
+        )
         self._lock = threading.Lock()
         self._training = False
+        self._learning = False
         self.state = self._load_state()
         self._task: asyncio.Task | None = None
         # Cross-process ownership: two servers (e.g. dev ports 8001/8002) may
@@ -178,6 +224,14 @@ class AutonomyLoop:
                     self.state[key] = disk[key]
         if newer("last_self_study_attempt"):
             for key in _STUDY_STATE_KEYS:
+                if key in disk:
+                    self.state[key] = disk[key]
+        if newer("last_learning_cycle_attempt"):
+            for key in _LEARNING_STATE_KEYS:
+                if key in disk:
+                    self.state[key] = disk[key]
+        if newer("last_local_practice_attempt"):
+            for key in _PRACTICE_STATE_KEYS:
                 if key in disk:
                     self.state[key] = disk[key]
         # Pause is an operator switch, not training evidence. Whichever process
@@ -365,6 +419,11 @@ class AutonomyLoop:
             if training is not None:
                 result["training"] = training
 
+        if self.learning_cycle_enabled:
+            learning = await self._maybe_learning_cycle()
+            if learning is not None:
+                result["learning_cycle"] = learning
+
         self._save_state()
         try:
             from synapse.observability.logger import audit
@@ -374,6 +433,7 @@ class AutonomyLoop:
                 tick=ticks,
                 consolidated=result["consolidated"],
                 training=(result["training"] or {}).get("status"),
+                learning_cycle=(result.get("learning_cycle") or {}).get("cycle_id"),
             )
         except Exception:
             pass
@@ -446,6 +506,123 @@ class AutonomyLoop:
             return outcome
         finally:
             self._release_training_lock()
+
+    async def _maybe_learning_cycle(self, *, force: bool = False) -> dict[str, Any] | None:
+        """Refresh the learning ledger/curriculum and reflect it into memory.
+
+        Runs when verified experience is new, on first run, or after the
+        cooldown. Optional bounded local practice is attempted only on its own
+        cooldown. This never trains weights or activates an adapter.
+        """
+        if not self.learning_cycle_enabled and not force:
+            return None
+        if self.state.get("paused") and not force:
+            return None
+        if self._learning:
+            return None
+        from synapse.cognition import CognitiveMemoryStore
+        from synapse.experience import ExperienceStore
+        from synapse.growth.learning_cycle import LearningCycle
+
+        experience = ExperienceStore(
+            self.workspace_root / ".synapse" / "experience.sqlite3"
+        )
+        learning = LearningCycle(self.workspace_root)
+        memory = CognitiveMemoryStore(
+            self.workspace_root / ".synapse" / "cognition.sqlite3"
+        )
+        self._learning = True
+        try:
+            verified = experience.count_distinct_training(verified_only=True)
+            now_ts = time.time()
+            last_attempt = float(
+                self.state.get("last_learning_cycle_attempt") or 0.0
+            )
+            last_verified = int(
+                self.state.get("last_learning_cycle_verified_examples") or 0
+            )
+            due = (
+                force
+                or last_attempt <= 0
+                or now_ts - last_attempt >= self.learning_cycle_cooldown
+                or verified > last_verified
+            )
+            if not due:
+                return None
+            cycle = learning.run_cycle(
+                experience,
+                autonomy=self,
+                memory_store=memory,
+                max_items=self.learning_cycle_max_items,
+                tenant_id="local",
+                actor_kind="system",
+                actor_id="autonomy",
+            )
+            curriculum = cycle.get("curriculum") or {}
+            readiness = cycle.get("readiness") or {}
+            practice: dict[str, Any] | None = None
+            if self.local_practice_enabled:
+                last_practice = float(
+                    self.state.get("last_local_practice_attempt") or 0.0
+                )
+                practice_due = (
+                    force
+                    or last_practice <= 0
+                    or now_ts - last_practice >= self.local_practice_cooldown
+                )
+                if practice_due:
+                    practice = await learning.practice_local(
+                        experience,
+                        limit=self.local_practice_limit,
+                        max_new_tokens=self.local_practice_max_tokens,
+                        source_origin="external_teacher",
+                        actor_kind="system",
+                        actor_id="autonomy",
+                    )
+            at = _now()
+            self.state["last_learning_cycle_attempt"] = time.time()
+            self.state["last_learning_cycle_at"] = at
+            self.state["last_learning_cycle_verified_examples"] = verified
+            self.state["last_learning_cycle_result"] = {
+                "cycle_id": cycle.get("cycle_id"),
+                "curriculum_id": curriculum.get("curriculum_id"),
+                "items": curriculum.get("item_count"),
+                "by_origin": curriculum.get("by_origin"),
+                "memory_created": (cycle.get("memory") or {}).get("created"),
+                "readiness_ready": readiness.get("ready"),
+                "blockers": readiness.get("blockers"),
+                "trained": False,
+                "changes_weights": False,
+            }
+            if practice is not None:
+                self.state["last_local_practice_attempt"] = time.time()
+                self.state["last_local_practice_at"] = at
+                self.state["last_local_practice_result"] = {
+                    "status": practice.get("status"),
+                    "reason": practice.get("reason"),
+                    "attempted": practice.get("attempted"),
+                    "completed": practice.get("completed"),
+                    "errors": practice.get("errors"),
+                    "criteria_passed": practice.get("criteria_passed"),
+                    "criteria_failed": practice.get("criteria_failed"),
+                    "local_model": practice.get("local_model"),
+                }
+            return {
+                "cycle_id": cycle.get("cycle_id"),
+                "curriculum_id": curriculum.get("curriculum_id"),
+                "items": curriculum.get("item_count"),
+                "by_origin": curriculum.get("by_origin"),
+                "memory": cycle.get("memory"),
+                "readiness": readiness,
+                "practice": practice,
+                "trained": False,
+                "changes_weights": False,
+            }
+        finally:
+            self._learning = False
+            memory.close()
+            learning.close()
+            experience.close()
 
     @staticmethod
     def _needs_experience(readiness: dict[str, Any]) -> bool:
@@ -695,6 +872,15 @@ class AutonomyLoop:
             if success:
                 # Only count the records as trained when the run completed.
                 self.state["last_train_verified_records"] = verified
+            try:
+                from synapse.development.integration import record_training_outcome
+
+                record_training_outcome(
+                    self.workspace_root,
+                    outcome=evidence,
+                )
+            except Exception:
+                pass
             return {
                 "status": evidence.get("status"),
                 "verified_records": verified,
@@ -811,6 +997,21 @@ class AutonomyLoop:
             "last_train_checked_at": self.state.get("last_train_checked_at"),
             "last_train_status": self.state.get("last_train_status"),
             "last_train_result": self.state.get("last_train_result"),
+            "learning_cycle_enabled": self.learning_cycle_enabled,
+            "learning_cycle_cooldown_seconds": self.learning_cycle_cooldown,
+            "learning_cycle_max_items": self.learning_cycle_max_items,
+            "local_practice_enabled": self.local_practice_enabled,
+            "local_practice_limit": self.local_practice_limit,
+            "local_practice_max_tokens": self.local_practice_max_tokens,
+            "local_practice_cooldown_seconds": self.local_practice_cooldown,
+            "last_learning_cycle_at": self.state.get("last_learning_cycle_at"),
+            "last_learning_cycle_result": self.state.get(
+                "last_learning_cycle_result"
+            ),
+            "last_local_practice_at": self.state.get("last_local_practice_at"),
+            "last_local_practice_result": self.state.get(
+                "last_local_practice_result"
+            ),
             "training_readiness": self.training_readiness(),
             "protocol_version": PROTOCOL_VERSION,
         }

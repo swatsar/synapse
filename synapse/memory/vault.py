@@ -46,6 +46,8 @@ class MemoryEntry:
     use_count: int = 0
     confidence: float = 1.0
     protocol_version: str = PROTOCOL_VERSION
+    tenant_id: str = "local"
+    workspace_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -59,6 +61,8 @@ class MemoryEntry:
             "use_count": self.use_count,
             "confidence": round(self.confidence, 2),
             "protocol_version": self.protocol_version,
+            "tenant_id": self.tenant_id,
+            "workspace_id": self.workspace_id,
         }
 
     @classmethod
@@ -75,6 +79,8 @@ class MemoryEntry:
             use_count=data.get("use_count", 0),
             confidence=data.get("confidence", 1.0),
             protocol_version=data.get("protocol_version", PROTOCOL_VERSION),
+            tenant_id=data.get("tenant_id", "local"),
+            workspace_id=data.get("workspace_id"),
         )
 
 
@@ -95,13 +101,17 @@ class MemoryVault:
     def _load(self) -> None:
         """Load memories from disk."""
         if not self.file_path.exists():
-            # Seed default project memory
-            self.create_entry(
-                title="Windows Test Execution Convention",
-                content="Always invoke pytest with --basetemp='F:/synapse-main/.pytest-run-tmp' to avoid Windows permission error [WinError 5] on pytest-current symlink.",
-                memory_type=MemoryType.CONVENTION,
-                tags=["windows", "pytest", "tests"],
-            )
+            # Seed default project memory. A read-only/failed filesystem must
+            # not prevent the vault from being constructed.
+            try:
+                self.create_entry(
+                    title="Windows Test Execution Convention",
+                    content="Always invoke pytest with --basetemp='F:/synapse-main/.pytest-run-tmp' to avoid Windows permission error [WinError 5] on pytest-current symlink.",
+                    memory_type=MemoryType.CONVENTION,
+                    tags=["windows", "pytest", "tests"],
+                )
+            except OSError:
+                logger.warning("Could not seed the memory vault at %s", self.file_path)
             return
 
         try:
@@ -112,8 +122,8 @@ class MemoryVault:
         except Exception as e:
             logger.error("Failed to load memory vault from %s: %s", self.file_path, e)
 
-    def _save(self) -> None:
-        """Persist memories to disk."""
+    def _save(self) -> bool:
+        """Persist memories to disk. Return False on a storage failure."""
         try:
             self.file_path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
@@ -122,8 +132,20 @@ class MemoryVault:
                 "entries": [e.to_dict() for e in self._entries.values()],
             }
             self.file_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            return True
         except Exception as e:
             logger.error("Failed to save memory vault: %s", e)
+            return False
+
+    @staticmethod
+    def _owned(
+        entry: MemoryEntry, tenant_id: str | None, workspace_id: str | None
+    ) -> bool:
+        if tenant_id is not None and entry.tenant_id != tenant_id:
+            return False
+        if workspace_id is not None and entry.workspace_id != workspace_id:
+            return False
+        return True
 
     def create_entry(
         self,
@@ -132,8 +154,10 @@ class MemoryVault:
         memory_type: MemoryType = MemoryType.PROJECT,
         tags: Optional[list[str]] = None,
         confidence: float = 1.0,
+        tenant_id: str = "local",
+        workspace_id: str | None = None,
     ) -> MemoryEntry:
-        """Create and store a new memory note."""
+        """Create and durably store a new memory note for one owner."""
         entry_id = f"mem_{uuid.uuid4().hex[:12]}"
         entry = MemoryEntry(
             id=entry_id,
@@ -142,16 +166,41 @@ class MemoryVault:
             memory_type=memory_type,
             tags=tags or [],
             confidence=confidence,
+            tenant_id=tenant_id,
+            workspace_id=workspace_id,
         )
+        previous = self._entries.get(entry.id)
         self._entries[entry.id] = entry
-        self._save()
+        if not self._save():
+            if previous is None:
+                self._entries.pop(entry.id, None)
+            else:
+                self._entries[entry.id] = previous
+            raise OSError("Failed to persist memory note")
         return entry
 
-    def get_entry(self, entry_id: str) -> Optional[MemoryEntry]:
-        return self._entries.get(entry_id)
+    def get_entry(
+        self,
+        entry_id: str,
+        tenant_id: str | None = None,
+        workspace_id: str | None = None,
+    ) -> Optional[MemoryEntry]:
+        entry = self._entries.get(entry_id)
+        if entry is None or not self._owned(entry, tenant_id, workspace_id):
+            return None
+        return entry
 
-    def list_entries(self, memory_type: Optional[MemoryType] = None) -> list[MemoryEntry]:
-        entries = list(self._entries.values())
+    def list_entries(
+        self,
+        memory_type: Optional[MemoryType] = None,
+        tenant_id: str | None = None,
+        workspace_id: str | None = None,
+    ) -> list[MemoryEntry]:
+        entries = [
+            entry
+            for entry in self._entries.values()
+            if self._owned(entry, tenant_id, workspace_id)
+        ]
         if memory_type:
             entries = [e for e in entries if e.memory_type == memory_type]
         return sorted(entries, key=lambda x: x.updated_at, reverse=True)
@@ -163,8 +212,10 @@ class MemoryVault:
         content: Optional[str] = None,
         memory_type: Optional[MemoryType] = None,
         tags: Optional[list[str]] = None,
+        tenant_id: str | None = None,
+        workspace_id: str | None = None,
     ) -> Optional[MemoryEntry]:
-        entry = self._entries.get(entry_id)
+        entry = self.get_entry(entry_id, tenant_id, workspace_id)
         if not entry:
             return None
         if title is not None:
@@ -179,22 +230,41 @@ class MemoryVault:
         self._save()
         return entry
 
-    def delete_entry(self, entry_id: str) -> bool:
-        if entry_id in self._entries:
-            del self._entries[entry_id]
-            self._save()
-            return True
-        return False
+    def delete_entry(
+        self,
+        entry_id: str,
+        tenant_id: str | None = None,
+        workspace_id: str | None = None,
+    ) -> bool:
+        """Delete only an entry owned by the caller; never touch foreign rows."""
+        entry = self.get_entry(entry_id, tenant_id, workspace_id)
+        if entry is None:
+            return False
+        del self._entries[entry_id]
+        if not self._save():
+            # The durable row still exists: restore the in-memory view so a
+            # failed delete is never reported as a successful removal.
+            self._entries[entry_id] = entry
+            return False
+        return True
 
-    def search(self, query: str, limit: int = 5) -> list[MemoryEntry]:
-        """Hybrid keyword and token relevance search across memory entries."""
+    def search(
+        self,
+        query: str,
+        limit: int = 5,
+        tenant_id: str | None = None,
+        workspace_id: str | None = None,
+    ) -> list[MemoryEntry]:
+        """Hybrid keyword and token relevance search across owned memories."""
         if not query.strip():
-            return self.list_entries()[:limit]
+            return self.list_entries(tenant_id=tenant_id, workspace_id=workspace_id)[:limit]
 
         q_terms = set(re.findall(r"\w+", query.lower()))
         scored: list[tuple[float, MemoryEntry]] = []
 
         for entry in self._entries.values():
+            if not self._owned(entry, tenant_id, workspace_id):
+                continue
             score = 0.0
             # Title match weight
             title_terms = set(re.findall(r"\w+", entry.title.lower()))

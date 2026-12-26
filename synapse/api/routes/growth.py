@@ -12,9 +12,18 @@ import os
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 
+from synapse.api.gated_action import invoke_gated_action
+from synapse.api.invocation_service import get_invocation_service
+from synapse.core.invocation import (
+    ApprovalReference,
+    InvocationRequest,
+    InvocationStatus,
+    action_fingerprint,
+)
 from synapse.growth import get_autonomy_loop, get_growth_network
+from synapse.security.principal import operator_principal
 
 router = APIRouter()
 PROTOCOL_VERSION = "1.0"
@@ -30,6 +39,59 @@ def _network():
 
 def _autonomy():
     return get_autonomy_loop(_workspace(), growth_network=_network())
+
+
+async def _gated_growth_invoke(
+    action: str,
+    params: dict[str, Any] | None = None,
+    *,
+    approval_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    from fastapi import HTTPException
+
+    service = get_invocation_service()
+    payload = params or {}
+    approval = None
+    if approval_id:
+        approval = ApprovalReference(
+            approval_id=approval_id,
+            fingerprint=action_fingerprint("growth", action, payload),
+        )
+    result = await service.invoke(
+        InvocationRequest(
+            principal=operator_principal(
+                service.capability_manager,
+                workspace_root=service.workspace_root,
+                principal_id="api-operator",
+            ),
+            action_type="growth",
+            action_name=action,
+            params=payload,
+            idempotency_key=idempotency_key,
+            approval=approval,
+            resource_scope=("workspace",) if action in {"record", "autonomy_train"} else (),
+            workspace_id=str(service.workspace_root),
+        )
+    )
+    if not result.success:
+        detail = {
+            "status": result.status.value,
+            "error": result.error,
+            "requires_approval": bool(result.requires_approval),
+            "invocation_receipt": result.receipt,
+        }
+        if result.status is InvocationStatus.APPROVAL_REQUIRED:
+            detail.update(result.result or {})
+        code = (
+            403
+            if result.status in (InvocationStatus.DENIED, InvocationStatus.APPROVAL_REQUIRED)
+            else 404 if result.status is InvocationStatus.NOT_FOUND
+            else 409 if result.status is InvocationStatus.CONFLICT
+            else 502
+        )
+        raise HTTPException(status_code=code, detail=detail)
+    return {**(result.result or {}), "invocation_receipt": result.receipt}
 
 
 def _self_development() -> dict[str, Any]:
@@ -178,12 +240,7 @@ async def growth_suggest(
 @router.post("/consolidate")
 async def growth_consolidate() -> dict[str, Any]:
     """Run one sleep-like consolidation pass (decay, prune, summarise)."""
-    summary = _network().consolidate()
-    return {
-        "consolidated": True,
-        "summary": summary,
-        "protocol_version": PROTOCOL_VERSION,
-    }
+    return await _gated_growth_invoke("consolidate")
 
 
 @router.post("/record")
@@ -197,17 +254,17 @@ async def growth_record(payload: dict[str, Any]) -> dict[str, Any]:
             "error": "task and skill are required",
             "protocol_version": PROTOCOL_VERSION,
         }
-    result = _network().record_execution(
-        task=task,
-        skill=skill,
-        provider=payload.get("provider"),
-        model=payload.get("model"),
-        success=bool(payload.get("success", True)),
-        error=payload.get("error"),
-        latency_ms=payload.get("latency_ms"),
-        session_id=payload.get("session_id"),
-    )
-    return {**result, "protocol_version": PROTOCOL_VERSION}
+    params = {
+        "task": task,
+        "skill": skill,
+        "provider": payload.get("provider"),
+        "model": payload.get("model"),
+        "success": bool(payload.get("success", True)),
+        "error": payload.get("error"),
+        "latency_ms": payload.get("latency_ms"),
+        "session_id": payload.get("session_id"),
+    }
+    return await _gated_growth_invoke("record", params)
 
 
 @router.get("/autonomy")
@@ -219,66 +276,253 @@ async def growth_autonomy() -> dict[str, Any]:
 @router.post("/autonomy/pause")
 async def growth_autonomy_pause() -> dict[str, Any]:
     """Stop consolidation and automatic training until explicitly resumed."""
-    loop = _autonomy()
-    return {"status": loop.pause(), "protocol_version": PROTOCOL_VERSION}
+    return await _gated_growth_invoke("autonomy_pause")
 
 
 @router.post("/autonomy/resume")
 async def growth_autonomy_resume() -> dict[str, Any]:
-    loop = _autonomy()
-    return {"status": loop.resume(), "protocol_version": PROTOCOL_VERSION}
+    return await _gated_growth_invoke("autonomy_resume")
 
 
 @router.post("/autonomy/tick")
 async def growth_autonomy_tick() -> dict[str, Any]:
     """Run one self-development cycle immediately (consolidate, maybe train)."""
-    loop = _autonomy()
-    cycle = await loop.tick()
-    return {
-        "cycle": cycle,
-        "status": loop.status(),
-        "protocol_version": PROTOCOL_VERSION,
-    }
+    return await _gated_growth_invoke("autonomy_tick")
 
 
 @router.post("/autonomy/train")
 async def growth_autonomy_train(
     force: bool = Query(default=False),
 ) -> dict[str, Any]:
-    """Run one gated LoRA training attempt immediately.
-
-    ``force`` bypasses the cooldown and the pause switch (an explicit operator
-    action); the verified-record threshold and the promotion gate still apply,
-    so this cannot train on unverified data or keep a worse adapter.
-    """
-    loop = _autonomy()
-    outcome = await loop.train_now(force=force)
-    return {
-        **outcome,
-        "status": loop.status(),
-        "protocol_version": PROTOCOL_VERSION,
-    }
+    """Run one gated LoRA training attempt immediately."""
+    return await _gated_growth_invoke("autonomy_train", {"force": force})
 
 
 @router.post("/autonomy/self-study")
 async def growth_autonomy_self_study(
     max_records: int = Query(default=8, ge=1, le=64),
 ) -> dict[str, Any]:
-    """Add grounded training experience from project documentation.
+    """Add grounded training experience from project documentation."""
+    return await _gated_growth_invoke("autonomy_self_study", {"max_records": max_records})
 
-    Extracted facts are re-verified against the source file. This endpoint is
-    the manual counterpart of the autonomous self-study step; it never calls a
-    model and never creates unverified samples.
-    """
-    loop = _autonomy()
-    result = await asyncio.to_thread(
-        loop.self_study_now, max_records=max_records,
+
+def _learning_workspace() -> Path:
+    service = get_invocation_service()
+    root = getattr(service, "workspace_root", None)
+    if root:
+        return Path(root).expanduser().resolve()
+    return _workspace()
+
+
+def _learning_idempotency_key(http_request: Request) -> str | None:
+    return http_request.headers.get("Idempotency-Key")
+
+
+def _live_experience_records(workspace: Path) -> list[Any]:
+    path = workspace / ".synapse" / "experience.sqlite3"
+    if not path.exists():
+        return []
+    from synapse.experience import ExperienceStore
+
+    store = ExperienceStore(path)
+    try:
+        return store.list_records(limit=10000)
+    finally:
+        store.close()
+
+
+@router.get("/learning")
+async def growth_learning_overview() -> dict[str, Any]:
+    """Comprehensive read-only growth scorecard across task experience."""
+    from synapse.experience import ExperienceStore
+    from synapse.growth import get_autonomy_loop, get_growth_network
+    from synapse.growth.learning_cycle import LearningCycle, summarize_experiences
+
+    workspace = _learning_workspace()
+    autonomy = get_autonomy_loop(workspace, growth_network=get_growth_network(workspace))
+    loop = LearningCycle(workspace)
+    experience = None
+    try:
+        exp_path = workspace / ".synapse" / "experience.sqlite3"
+        if exp_path.exists():
+            experience = ExperienceStore(exp_path)
+            payload = loop.overview(experience, autonomy=autonomy)
+        else:
+            payload = {
+                "learning": summarize_experiences([]),
+                "readiness": autonomy.training_readiness(),
+                "ledger": loop.ledger_snapshot(),
+                "trained_here": False,
+                "changes_weights_here": False,
+                "note": ("read-only overview; no verified experience has been stored yet"),
+            }
+    finally:
+        loop.close()
+        if experience is not None:
+            experience.close()
+    payload["self_development"] = _self_development()
+    try:
+        status = get_growth_network(workspace).status()
+        payload["growth_network"] = {
+            key: status.get(key)
+            for key in (
+                "status",
+                "events",
+                "nodes",
+                "edges",
+                "nodes_by_kind",
+                "myelinated_paths",
+                "consolidation_passes",
+            )
+        }
+    except Exception as exc:
+        payload["growth_network_error"] = str(exc)
+    payload["protocol_version"] = PROTOCOL_VERSION
+    return payload
+
+
+@router.get("/learning/examples")
+async def growth_learning_examples(
+    status: str | None = None,
+    origin: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Live classification of stored task experience by origin and status."""
+    from synapse.growth.learning_cycle import (
+        ORIGINS,
+        STATUSES,
+        aggregate_examples,
     )
+
+    if status is not None and status not in STATUSES:
+        raise HTTPException(status_code=400, detail=f"unsupported status: {status}")
+    if origin is not None and origin not in ORIGINS:
+        raise HTTPException(status_code=400, detail=f"unsupported origin: {origin}")
+    workspace = _learning_workspace()
+    entries = list(aggregate_examples(_live_experience_records(workspace)).values())
+    if status is not None:
+        entries = [item for item in entries if item["status"] == status]
+    if origin is not None:
+        entries = [item for item in entries if origin in item["origins"]]
+    entries.sort(
+        key=lambda item: (
+            0 if item["status"] == "verified" else 1,
+            item["origin"],
+            item["example_key"],
+        )
+    )
+    total = len(entries)
+    page = entries[offset : offset + limit]
+    for item in page:
+        item.pop("sources", None)
     return {
-        **result,
-        "status": loop.status(),
+        "examples": page,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(page) < total,
+        "note": (
+            "metadata only; raw training texts stay in the canonical "
+            "experience store and are not duplicated in this response"
+        ),
         "protocol_version": PROTOCOL_VERSION,
     }
+
+
+@router.get("/learning/curricula")
+async def growth_learning_curricula(
+    limit: int = Query(default=20, ge=1, le=100),
+) -> dict[str, Any]:
+    from synapse.growth.learning_cycle import LearningCycle
+
+    loop = LearningCycle(_learning_workspace())
+    try:
+        curricula = loop.list_curricula(limit=limit)
+    finally:
+        loop.close()
+    return {
+        "curricula": curricula,
+        "count": len(curricula),
+        "protocol_version": PROTOCOL_VERSION,
+    }
+
+
+@router.get("/learning/practice")
+async def growth_learning_practice_history(
+    limit: int = Query(default=20, ge=1, le=100),
+) -> dict[str, Any]:
+    from synapse.growth.learning_cycle import LearningCycle
+
+    loop = LearningCycle(_learning_workspace())
+    try:
+        practice = loop.list_practice(limit=limit)
+    finally:
+        loop.close()
+    return {
+        "practice": practice,
+        "count": len(practice),
+        "protocol_version": PROTOCOL_VERSION,
+    }
+
+
+@router.post("/learning/sync")
+async def growth_learning_sync(http_request: Request) -> dict[str, Any]:
+    return await invoke_gated_action(
+        "growth",
+        "learning_sync",
+        {},
+        idempotency_key=_learning_idempotency_key(http_request),
+    )
+
+
+@router.post("/learning/curriculum")
+async def growth_learning_curriculum(
+    http_request: Request,
+    max_items: int = Query(default=200, ge=1, le=500),
+) -> dict[str, Any]:
+    return await invoke_gated_action(
+        "growth",
+        "learning_curriculum",
+        {"max_items": max_items},
+        idempotency_key=_learning_idempotency_key(http_request),
+    )
+
+
+@router.post("/learning/practice")
+async def growth_learning_practice(
+    http_request: Request,
+    limit: int = Query(default=3, ge=1, le=10),
+    max_new_tokens: int = Query(default=256, ge=64, le=2048),
+    source_origin: str = Query(default="external_teacher"),
+    local_model: str | None = Query(default=None, max_length=200),
+) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "limit": limit,
+        "max_new_tokens": max_new_tokens,
+        "source_origin": source_origin,
+    }
+    if local_model:
+        params["local_model"] = local_model
+    return await invoke_gated_action(
+        "growth",
+        "learning_practice",
+        params,
+        idempotency_key=_learning_idempotency_key(http_request),
+    )
+
+
+@router.post("/learning/cycle")
+async def growth_learning_cycle(
+    http_request: Request,
+    max_items: int = Query(default=200, ge=1, le=500),
+) -> dict[str, Any]:
+    return await invoke_gated_action(
+        "growth",
+        "learning_cycle",
+        {"max_items": max_items},
+        idempotency_key=_learning_idempotency_key(http_request),
+    )
 
 
 __all__ = ["router"]

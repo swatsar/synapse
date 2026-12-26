@@ -99,6 +99,28 @@ def test_checkpoint_endpoint(app_client, mock_checkpoint_manager):
 
 
 @pytest.mark.unit
+def test_checkpoint_endpoint_works_with_real_manager():
+    """The route must satisfy the real manager's state-first signature.
+
+    A MagicMock accepts any call, so the previous mock-only test could not see
+    that the endpoint omitted the required ``state`` argument.
+    """
+    from synapse.api.app import create_app
+    from synapse.core.checkpoint import CheckpointManager
+
+    manager = CheckpointManager()
+    client = TestClient(create_app(checkpoint_manager=manager))
+
+    response = client.post("/checkpoint", json={"state": {"key": "value"}})
+
+    assert response.status_code == 200
+    checkpoint = manager.get_checkpoint(response.json()["checkpoint_id"])
+    assert checkpoint is not None
+    assert checkpoint.state == {"key": "value"}
+    assert checkpoint.verify_integrity() is True
+
+
+@pytest.mark.unit
 def test_rollback_endpoint(app_client, mock_rollback_manager):
     """Test POST /rollback endpoint."""
     response = app_client.post("/rollback", json={

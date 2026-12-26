@@ -88,6 +88,16 @@ class ProtocolAdapter(ABC):
                        **kwargs: Any) -> dict[str, Any]:
         raise NotImplementedError
 
+    async def complete(self, model: str, messages: list[dict[str, Any]],
+                       base_url: str | None, api_key: str | None,
+                       **kwargs: Any) -> dict[str, Any]:
+        """Uniform provider-interface alias for :meth:`generate`.
+
+        Note: ProtocolAdapter.generate has a different (model, messages, …)
+        signature than LLMProvider.generate(prompt); the alias preserves it.
+        """
+        return await self.generate(model, messages, base_url, api_key, **kwargs)
+
 
 class OpenAICompatibleAdapter(ProtocolAdapter):
     """Chat Completions over HTTP — the common case for custom providers."""

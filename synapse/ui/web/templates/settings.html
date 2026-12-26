@@ -68,18 +68,18 @@
   <section class="card" id="api-auth-card" hidden aria-labelledby="api-auth-title">
     <div class="section-head">
       <div>
-        <h2 id="api-auth-title">Защита HTTP API</h2>
+        <h2 id="api-auth-title">Доступ к серверу</h2>
         <p class="hint" id="api-auth-help"></p>
       </div>
       <span class="badge badge-warn">Только для этой вкладки</span>
     </div>
     <form id="api-key-form" class="stack">
       <div class="field">
-        <label for="api-key">SYNAPSE_API_KEY</label>
-        <input id="api-key" type="password" autocomplete="off" placeholder="Вставьте API-ключ">
-        <p class="hint">Ключ хранится в <code>sessionStorage</code> и исчезнет после закрытия вкладки. Он не записывается на диск.</p>
+        <label for="api-key">Ключ доступа</label>
+        <input id="api-key" type="password" autocomplete="off" required>
+        <p class="hint">Браузер использует ключ для запросов к Synapse до закрытия вкладки.</p>
       </div>
-      <div><button type="submit">Применить в этой вкладке</button></div>
+      <div><button type="submit">Подключиться</button></div>
     </form>
   </section>
 
@@ -258,7 +258,7 @@
         <span class="form-status" id="model-form-status" role="status"></span>
       </div>
     </form>
-    <div id="models" class="provider-grid ui-8a359a76"><p class="muted">Загрузка моделей…</p></div>
+    <div id="models-list" class="provider-grid ui-8a359a76"><p class="muted">Загрузка моделей…</p></div>
   </section>
 
   <section class="card settings-section" id="backups" aria-labelledby="backups-title">
@@ -273,7 +273,7 @@
       <button type="button" id="create-backup">Создать копию</button>
       <button type="button" class="secondary" id="refresh-backups">Обновить список</button>
     </div>
-    <div id="backups" class="list-rows"><p class="muted">Загрузка копий…</p></div>
+    <div id="backups-list" class="list-rows"><p class="muted">Загрузка копий…</p></div>
     <details class="tech-details">
       <summary>Где лежат файлы и как восстановить вручную</summary>
       <p class="hint">Копии хранятся в каталоге, который возвращает сервер. Чтобы восстановить состояние: остановите Synapse, сохраните текущую базу, замените её файлом <code>backup_*.sqlite3</code> и запустите сервис снова.</p>

@@ -76,10 +76,10 @@ def _preferred_external_model() -> str | None:
         return None
 
 
-def _quota_summary() -> dict[str, Any]:
+def _quota_summary(model_id: str | None = None) -> dict[str, Any]:
     try:
         from synapse.integrations.opencode_bridge import quota_status
-        return quota_status()
+        return quota_status(model_id) if model_id else quota_status()
     except Exception:
         return {"exhausted": False, "message": None, "retry_after_seconds": 0}
 
@@ -145,7 +145,7 @@ async def _fallback_to_local(
     manifests = _downloaded_manifests()
     if not manifests:
         return None
-    quota = _quota_summary()
+    quota = _quota_summary(source_model)
     reason = _primary_error(primary)
     try:
         result = await _local_response(manifests[0], prompt, max_new_tokens)
@@ -194,7 +194,17 @@ async def execute_local_task(ctx: ExecutionContext, task: str = "", **params):
     max_new_tokens = _requested_tokens(params)
     requested_model = str(params.get("model") or "").strip()
     if requested_model:
-        result = await _router_result(task, prompt, requested_model)
+        if params.get("_selected_opencode") is True and _is_opencode_model(requested_model):
+            from synapse.llm.opencode_provider import OpenCodeCLIProvider
+
+            try:
+                answer = await OpenCodeCLIProvider(requested_model).generate(task, selected_by_user=True)
+            except RuntimeError as exc:
+                result = {"success": False, "error": str(exc), "provider": "opencode", "model": requested_model}
+            else:
+                result = {"success": True, **answer}
+        else:
+            result = await _router_result(task, prompt, requested_model)
         if result.get("success") or not _is_opencode_model(requested_model):
             return result
         fallback = await _fallback_to_local(
@@ -202,7 +212,7 @@ async def execute_local_task(ctx: ExecutionContext, task: str = "", **params):
         )
         if fallback is not None:
             return fallback
-        quota = _quota_summary()
+        quota = _quota_summary(requested_model)
         if quota.get("exhausted"):
             result = dict(result)
             result["error"] = _quota_error_message(quota)

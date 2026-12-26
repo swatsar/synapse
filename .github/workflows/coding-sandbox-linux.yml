@@ -1,0 +1,39 @@
+name: coding-sandbox-linux
+
+# Real Docker isolation guarantees for the coding test runner can only be
+# verified on a Linux runner with Docker Engine. Windows must never report
+# these checks as security evidence.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "synapse/api/coding_sandbox.py"
+      - "synapse/api/platform_actions.py"
+      - "tests/integration/test_coding_sandbox_linux.py"
+      - ".github/workflows/coding-sandbox-linux.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  docker-coding-isolation:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify Docker daemon
+        run: docker info
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies only
+        run: python -m pip install -e .[dev]
+      - name: Run coding sandbox canaries
+        env:
+          SYNAPSE_CODING_SANDBOX_IMAGE: "python@sha256:REPLACE_WITH_REAL_DIGEST"
+          SYNAPSE_CODING_SANDBOX_ALLOWED_IMAGES: "python@sha256:REPLACE_WITH_REAL_DIGEST"
+        run: python -m pytest tests/integration/test_coding_sandbox_linux.py -q

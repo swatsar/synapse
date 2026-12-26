@@ -290,10 +290,19 @@ class SecurityAuditor:
 
 
 _default_auditor: Optional[SecurityAuditor] = None
+_default_auditor_root: str = ""
 
 
 def get_security_auditor(workspace_root: Optional[str | Path] = None) -> SecurityAuditor:
-    global _default_auditor
-    if _default_auditor is None:
+    """Return an auditor scoped to the requested workspace root.
+
+    The auditor is cached per root, not globally: reusing an auditor created for
+    the repository root on a different tenant/workspace would either reject a
+    valid in-scope target or, worse, scan outside the caller's workspace.
+    """
+    global _default_auditor, _default_auditor_root
+    root = str(Path(workspace_root).resolve()) if workspace_root else str(Path(os.getcwd()).resolve())
+    if _default_auditor is None or _default_auditor_root != root:
         _default_auditor = SecurityAuditor(workspace_root)
+        _default_auditor_root = root
     return _default_auditor

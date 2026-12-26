@@ -101,6 +101,7 @@ class Task:
     exclusive: bool = True
     budget_id: str | None = None
     version: int = 0
+    checkpoint_id: str | None = None
     created_at: str = field(default_factory=now_iso)
 
 

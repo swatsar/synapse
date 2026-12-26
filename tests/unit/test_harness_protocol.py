@@ -23,7 +23,7 @@ def test_jsonl_parser_preserves_unknown_events_and_final_text():
     events, output = parse_jsonl(
         '{"type":"thread.started","id":"x"}\n'
         '{"type":"agent_message","message":{"content":"done"}}\n'
-        'not-json\n'
+        "not-json\n"
     )
     assert len(events) == 3
     assert output == "done"
@@ -73,3 +73,6 @@ async def test_fixture_cli_produces_real_receipt(tmp_path):
     assert result.output == "fixture-output"
     assert result.receipt["status"] == "completed"
     assert result.receipt["returncode"] == 0
+    assert result.receipt["verified"] is True
+    assert result.receipt["verified_scope"] == "execution_receipt"
+    assert result.receipt["protocol_version"] == "1.0"

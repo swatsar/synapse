@@ -26,3 +26,35 @@ def test_training_preflight_requires_holdout():
     result = check_training_preflight(snapshot=snapshot, base_model="local-model", require_gpu=False)
     assert result.ready is False
     assert "non_empty_holdout_required" in result.blockers
+
+
+def test_training_preflight_rejects_overlapping_old_snapshot():
+    snapshot = DatasetSnapshot(
+        snapshot_id="ds-legacy-overlap",
+        schema_version="1.0",
+        source_record_ids=("a",),
+        train_ids=("a",),
+        dev_ids=(),
+        holdout_ids=("a",),
+        manifest_hash="hash",
+        created_at="then",
+    )
+    result = check_training_preflight(snapshot=snapshot, base_model="local-model", require_gpu=False)
+    assert result.ready is False
+    assert "dataset_split_overlap" in result.blockers
+
+
+def test_training_preflight_rejects_empty_train():
+    snapshot = DatasetSnapshot(
+        snapshot_id="ds-empty-train",
+        schema_version="1.0",
+        source_record_ids=("a",),
+        train_ids=(),
+        dev_ids=(),
+        holdout_ids=("a",),
+        manifest_hash="hash",
+        created_at="then",
+    )
+    result = check_training_preflight(snapshot=snapshot, base_model="local-model", require_gpu=False)
+    assert result.ready is False
+    assert "non_empty_train_required" in result.blockers
