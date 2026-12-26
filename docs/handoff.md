@@ -1,5 +1,7 @@
 # Synapse Handoff
 
+See the [Phase 15 core experiment](architecture/phase15-report.md) for the latest standalone research. It leaves the deployed model and active adapters unchanged.
+
 ## Current phase
 Phase 9 — User-Directed Cognitive Development (experimental).
 
