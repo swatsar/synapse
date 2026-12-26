@@ -5,7 +5,6 @@ Sandbox interface and registry for pluggable backends
 PROTOCOL_VERSION = "1.0"
 """
 
-import asyncio
 import hashlib
 import json
 from dataclasses import dataclass
@@ -356,7 +355,7 @@ class SandboxRegistry:
 
 # Test-only sandbox implementation
 class ProcessSandbox:
-    """Test-only in-process sandbox for lightweight unit tests.
+    """Test-only worker sandbox for lightweight unit tests.
     Explicitly marked as simulated. Not suitable for production untrusted code execution.
     """
     is_test_only: bool = True
@@ -388,18 +387,27 @@ class ProcessSandbox:
         code: str,
         inputs: dict[str, Any]
     ) -> ExecutionResult:
-        """Execute code in process sandbox"""
+        """Run simulated sandbox code in a disposable child process."""
+        import textwrap
         import time
+
+        from synapse.runtime.worker_backend import IsolatedWorkerBackend
+
         start = time.perf_counter()
 
         try:
-            # Create execution namespace
-            namespace = {"inputs": inputs, "result": None}
-
-            # Execute code
-            exec(code, namespace)  # nosec B102
-
-            output = namespace.get("result")
+            source = (
+                "def handler(inputs):\n    result = None\n"
+                + textwrap.indent(code, "    ")
+                + "\n    return {'value': result}\n"
+            )
+            response = await IsolatedWorkerBackend.run_skill(
+                source_code=source,
+                params={"inputs": inputs},
+                limits=contract.resource_limits,
+                isolation_level="sandbox",
+            )
+            output = response["value"]
 
             # Calculate hash
             result_hash = self._hash_result(output)

@@ -4,6 +4,7 @@ Implements SYSTEM_SPEC_v3.1 - Environment Abstraction.
 With comprehensive audit logging.
 """
 import platform
+import shlex
 import subprocess
 from abc import ABC, abstractmethod
 from enum import Enum
@@ -26,6 +27,10 @@ class OSType(str, Enum):
 class EnvironmentAdapter(ABC):
     """Base class for environment adapters."""
 
+    @staticmethod
+    def _arguments(command: str) -> list[str]:
+        return shlex.split(command)
+
     @abstractmethod
     async def get_home_dir(self) -> Path:
         """Get user home directory."""
@@ -36,7 +41,7 @@ class EnvironmentAdapter(ABC):
 
     @abstractmethod
     async def execute_command(self, command: str, timeout: int = 60) -> dict:
-        """Execute shell command safely."""
+        """Run a program with literal arguments, without a shell."""
 
     @abstractmethod
     async def get_os_info(self) -> dict:
@@ -66,8 +71,8 @@ class LinuxAdapter(EnvironmentAdapter):
 
         try:
             result = subprocess.run(
-                command,
-                shell=True,  # nosec B602
+                self._arguments(command),
+                shell=False,
                 capture_output=True,
                 text=True,
                 timeout=timeout
@@ -128,6 +133,15 @@ class MacOSAdapter(LinuxAdapter):
 class WindowsAdapter(EnvironmentAdapter):
     """Windows environment adapter."""
 
+    @staticmethod
+    def _arguments(command: str) -> list[str]:
+        # Preserve backslashes in Windows paths. Let subprocess quote the argv list.
+        parts = shlex.split(command, posix=False)
+        return [
+            part[1:-1] if len(part) >= 2 and part[0] == part[-1] and part[0] in ("'", '"') else part
+            for part in parts
+        ]
+
     async def get_home_dir(self) -> Path:
         """Get Windows home directory."""
         return Path.home()
@@ -148,8 +162,8 @@ class WindowsAdapter(EnvironmentAdapter):
 
         try:
             result = subprocess.run(
-                command,
-                shell=True,  # nosec B602
+                self._arguments(command),
+                shell=False,
                 capture_output=True,
                 text=True,
                 timeout=timeout

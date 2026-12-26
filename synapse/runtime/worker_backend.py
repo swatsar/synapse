@@ -9,11 +9,11 @@ import asyncio
 import json
 import logging
 import os
-import pickle
 import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -94,7 +94,6 @@ _WORKER_RUNNER_CODE = r'''
 import sys
 import os
 import json
-import pickle
 import inspect
 import asyncio
 import threading
@@ -128,8 +127,8 @@ def _watch_parent(parent_pid):
 
 def run():
     payload_file = sys.argv[1]
-    with open(payload_file, "rb") as f:
-        payload = pickle.load(f)
+    with open(payload_file, encoding="utf-8") as f:
+        payload = json.load(f)
 
     parent_pid = payload.get("parent_pid")
     if isinstance(parent_pid, int) and parent_pid > 0:
@@ -196,7 +195,11 @@ def run():
         if handler is None:
             raise AttributeError("No handler or run_skill defined in source code")
     elif target_type == "callable":
-        handler = payload["callable"]
+        from importlib import import_module
+        module, name = payload["callable"]
+        handler = import_module(module)
+        for part in name.split("."):
+            handler = getattr(handler, part)
     else:
         raise ValueError(f"Unknown target_type: {target_type}")
 
@@ -236,6 +239,34 @@ if __name__ == "__main__":
 '''
 
 
+@dataclass
+class SourceSkillHandler:
+    """A checked skill definition. Construct its instance only in a worker."""
+
+    source_code: str
+
+    async def __call__(self, context=None, **params):
+        return await IsolatedWorkerBackend.run_skill(
+            source_code=self.source_code, context=context, params=params
+        )
+
+
+def _callable_reference(handler: Callable | None) -> tuple[str, str]:
+    """Send a module reference to the worker, never a live Python object."""
+    module = getattr(handler, "__module__", None)
+    name = getattr(handler, "__qualname__", None)
+    if not module or module == "__main__" or not name:
+        raise TypeError("Worker handlers must be importable functions or source skills")
+    target = sys.modules.get(module)
+    for part in name.split("."):
+        if not part.isidentifier():
+            raise TypeError("Worker handlers cannot be closures or lambdas")
+        target = getattr(target, part, None)
+    if target is not handler:
+        raise TypeError("Worker handler must be accessible by module and qualified name")
+    return module, name
+
+
 class IsolatedWorkerBackend:
     """Backend executing skill handlers in isolated Python worker subprocesses."""
 
@@ -268,6 +299,9 @@ class IsolatedWorkerBackend:
         isolation_level: Optional[str] = None,
     ) -> dict[str, Any]:
         """Execute a skill file or callable in an isolated worker process."""
+        # A registry may supply a generated skill through the callable API.
+        if isinstance(handler_callable, SourceSkillHandler) and not file_path:
+            source_code = handler_callable.source_code
         # Resolve target type
         if source_code is not None:
             target_type = "source"
@@ -317,9 +351,9 @@ class IsolatedWorkerBackend:
 
         payload = {
             "target_type": target_type,
-            "file_path": file_path,
+            "file_path": os.fspath(file_path) if file_path is not None else None,
             "source_code": source_code,
-            "callable": handler_callable,
+            "callable": _callable_reference(handler_callable) if target_type == "callable" else None,
             "params": params,
             "context_data": context_data,
             "isolation_type": iso.value if hasattr(iso, "value") else str(iso),
@@ -327,12 +361,12 @@ class IsolatedWorkerBackend:
         }
 
         with tempfile.TemporaryDirectory(prefix="synapse_worker_") as tmpdir:
-            payload_path = os.path.join(tmpdir, "payload.pkl")
+            payload_path = os.path.join(tmpdir, "payload.json")
             runner_script_path = os.path.join(tmpdir, "runner.py")
             output_path = payload_path + ".out"
 
-            with open(payload_path, "wb") as f:
-                pickle.dump(payload, f)
+            with open(payload_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, allow_nan=False)
 
             with open(runner_script_path, "w", encoding="utf-8") as f:
                 f.write(_WORKER_RUNNER_CODE)

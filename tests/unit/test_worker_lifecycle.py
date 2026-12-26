@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-import os
-import pickle
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -62,7 +61,7 @@ def test_worker_exits_when_parent_process_disappears(tmp_path):
     )
     runner = tmp_path / "runner.py"
     runner.write_text(_WORKER_RUNNER_CODE, encoding="utf-8")
-    payload_path = tmp_path / "payload.pkl"
+    payload_path = tmp_path / "payload.json"
     payload = {
         "target_type": "source",
         "source_code": (
@@ -82,7 +81,7 @@ def test_worker_exits_when_parent_process_disappears(tmp_path):
         "isolation_type": "subprocess",
         "parent_pid": dummy_parent.pid,
     }
-    payload_path.write_bytes(pickle.dumps(payload))
+    payload_path.write_text(json.dumps(payload), encoding="utf-8")
     env = IsolatedWorkerBackend._build_clean_env()
     proc = subprocess.Popen(
         [sys.executable, "-I", "-B", str(runner), str(payload_path)],

@@ -132,7 +132,7 @@ git clone ... && pip install -e .
 
 # Переменные окружения
 export SYNAPSE_API_KEY="$(openssl rand -hex 32)"
-export DATABASE_URL="postgresql://synapse_user:StrongPass123!@localhost:5432/synapse"
+export DATABASE_URL="postgresql://localhost:5432/synapse"
 export VECTOR_DB_URL="http://localhost:6333"
 export OPENAI_API_KEY="sk-..."
 

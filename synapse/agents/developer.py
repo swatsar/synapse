@@ -41,18 +41,6 @@ BLOCKED_MODULES = {
 }
 
 
-def _safe_exec(code_obj, namespace: dict) -> None:
-    """Execute compiled skill code in an isolated namespace.
-
-    This function exists to provide a single, audited point where dynamic
-    code execution happens. Called ONLY after AST security scan passes.
-
-    Bandit B102 is suppressed here: exec() is intentional, controlled,
-    and runs in an isolated namespace dict per SYSTEM_SPEC_v3.1 §4.
-    """
-    exec(code_obj, namespace)  # nosec B102
-
-
 @dataclass
 class GeneratedSkill:
     """A skill produced by DeveloperAgent — not yet active."""
@@ -94,6 +82,7 @@ from typing import Any, Dict, Optional
 from synapse.skills.base import BaseSkill
 from synapse.observability.logger import audit
 
+PROTOCOL_VERSION = "1.0"
 
 
 class {class_name}(BaseSkill):
@@ -561,38 +550,24 @@ RESPOND WITH ONLY PYTHON CODE, no markdown, no explanations."""
         return "".join(w.capitalize() for w in snake_name.split("_")) + "Skill"
 
     def _build_handler(self, skill: GeneratedSkill):
-        """Compile generated code and return execute() coroutine.
+        """Validate the class without running generated module code in the host."""
+        from synapse.runtime.worker_backend import SourceSkillHandler
 
-        Security: exec() is intentionally used here to dynamically load
-        LLM-generated skills that have ALREADY passed AST security scanning
-        (see _ast_security_scan). The code runs in an isolated namespace
-        with no access to the outer scope. This is the sandboxed execution
-        layer documented in SYSTEM_SPEC_v3.1 §4 (Execution Trust Model).
-        """
-        if not skill.passed_ast_scan:
-            logger.warning("Refusing to build handler for skill that failed AST scan: %s", skill.name)
+        if not skill.passed_ast_scan or self._ast_security_scan(skill.code):
             async def blocked_handler(**kwargs):
                 return {"status": "blocked", "error": "Skill failed security scan"}
+
             return blocked_handler
 
-        namespace: dict[str, Any] = {}
-        try:
-            # Skills reach this point ONLY after:
-            # 1. AST security scan passes (no os/sys/subprocess/eval/exec imports)
-            # 2. Human approval (in production flow)
-            # The isolated namespace prevents access to outer scope.
-            compiled = compile(skill.code, f"<synapse_skill:{skill.name}>", "exec")
-            _safe_exec(compiled, namespace)
-            class_name = self._to_class_name(skill.name)
-            cls = namespace.get(class_name)
-            if cls:
-                instance = cls()
-                return instance.execute
-        except (SyntaxError, ValueError, TypeError, AttributeError) as e:
-            logger.warning("Could not compile skill %s: %s", skill.name, e)
+        class_name = self._to_class_name(skill.name)
+        if class_name.isidentifier() and any(
+            isinstance(node, ast.ClassDef) and node.name == class_name
+            for node in ast.parse(skill.code).body
+        ):
+            return SourceSkillHandler(f"{skill.code}\nhandler = {class_name}().execute\n")
 
         async def noop_handler(**kwargs):
-            return {"status": "not_compiled", "error": "Skill code compilation failed"}
+            return {"status": "not_compiled", "error": "Skill class missing"}
 
         return noop_handler
 
