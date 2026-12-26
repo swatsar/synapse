@@ -6,6 +6,7 @@ workspace. A backend either satisfies the contract or refuses to run. On this
 Windows development host Docker is unavailable, so ``available()`` is False
 and the coding workflow reports ``unavailable`` rather than falling back.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -45,10 +46,13 @@ class CodingSandboxContract:
 
     def validate(self) -> bool:
         return bool(
-            self.execution_id and self.workspace_id
+            self.execution_id
+            and self.workspace_id
             and "@sha256:" in self.image
-            and self.command and self.deadline_seconds > 0
-            and self.input_dir and self.output_dir
+            and self.command
+            and self.deadline_seconds > 0
+            and self.input_dir
+            and self.output_dir
         )
 
 
@@ -88,8 +92,10 @@ class DockerCodingSandbox:
         try:
             completed = subprocess.run(
                 [self.docker_binary(), "info", "--format", "{{json .SecurityOptions}}"],
-                capture_output=True, text=True,
-                timeout=10, check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
             )
             if completed.returncode != 0:
                 return False
@@ -115,33 +121,61 @@ class DockerCodingSandbox:
         output.mkdir(parents=True, exist_ok=True)
         cidfile = output / f".{contract.execution_id}.cid"
         return [
-            self.docker_binary(), "run", "--cidfile", str(cidfile),
-            "--rm", "--network", contract.network,
+            self.docker_binary(),
+            "run",
+            "--cidfile",
+            str(cidfile),
+            "--rm",
+            "--network",
+            contract.network,
             "--read-only" if contract.read_only else "--read-write",
-            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-            "--pids-limit", str(contract.pids_limit),
-            "--cpus", str(contract.cpu_limit),
-            "--memory", f"{contract.memory_mb}m",
-            "--user", "65534:65534",
-            "-v", f"{inputs}:/workspace:ro",
-            "-v", f"{output}:/output:rw",
-            "--workdir", "/output",
-            "-e", "PYTHONDONTWRITEBYTECODE=1",
-            "-e", "PYTHONIOENCODING=utf-8",
-            self.image, *contract.command,
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--pids-limit",
+            str(contract.pids_limit),
+            "--cpus",
+            str(contract.cpu_limit),
+            "--memory",
+            f"{contract.memory_mb}m",
+            "--user",
+            "65534:65534",
+            "-v",
+            f"{inputs}:/workspace:ro",
+            "-v",
+            f"{output}:/output:rw",
+            "--workdir",
+            "/output",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "-e",
+            "PYTHONIOENCODING=utf-8",
+            self.image,
+            *contract.command,
         ]
 
     def run(self, contract: CodingSandboxContract) -> CodingSandboxResult:
         command = self.build_command(contract)
         cancel_event = contract.cancel_event
         if cancel_event is not None and cancel_event.is_set():
-            return CodingSandboxResult("cancelled", None, "", evidence={
-                "backend": self.backend_id, "production_isolation": True,
-            })
+            return CodingSandboxResult(
+                "cancelled",
+                None,
+                "",
+                evidence={
+                    "backend": self.backend_id,
+                    "production_isolation": True,
+                },
+            )
         try:
             completed = subprocess.run(
-                command, capture_output=True, text=True, errors="replace",
-                timeout=float(contract.deadline_seconds), check=False,
+                command,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=float(contract.deadline_seconds),
+                check=False,
             )
             exit_code = completed.returncode
             output = (completed.stdout + "\n" + completed.stderr)[:12000]
@@ -161,8 +195,11 @@ class DockerCodingSandbox:
             digest = hashlib.sha256(item.read_bytes()).hexdigest()
             artifacts.append({"path": item.name, "sha256": digest, "bytes": item.stat().st_size})
         return CodingSandboxResult(
-            status=status, exit_code=exit_code, output=output,
-            artifacts=artifacts, artifacts_verified=bool(artifacts),
+            status=status,
+            exit_code=exit_code,
+            output=output,
+            artifacts=artifacts,
+            artifacts_verified=bool(artifacts),
             evidence={
                 "backend": self.backend_id,
                 "production_isolation": True,
@@ -188,16 +225,17 @@ class DockerCodingSandbox:
             return
         try:
             subprocess.run(
-                ["docker", "rm", "-f", cid], capture_output=True, text=True,
-                timeout=10, check=False,
+                ["docker", "rm", "-f", cid],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
             )
         except (OSError, subprocess.SubprocessError):
             pass
 
 
-def prepare_snapshot(
-    *, source: str | Path, workspace_root: str | Path, execution_id: str
-) -> Path:
+def prepare_snapshot(*, source: str | Path, workspace_root: str | Path, execution_id: str) -> Path:
     """Copy a project into a disposable directory, excluding user state."""
     root = Path(workspace_root).expanduser().resolve()
     src = Path(source).expanduser().resolve()

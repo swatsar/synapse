@@ -10,6 +10,7 @@ bitsandbytes runtime is installed and explicitly requested.
 instead of creating a fresh adapter. This is the controlled sequential arm
 used by the replay/forgetting ablation; the parent adapter is never modified.
 """
+
 from __future__ import annotations
 
 import gc
@@ -82,7 +83,7 @@ def _text_batches(texts: list[str], batch_size: int) -> list[list[str]]:
     error. Batches keep peak memory bounded regardless of dataset size.
     """
     size = max(1, int(batch_size))
-    return [texts[start:start + size] for start in range(0, len(texts), size)]
+    return [texts[start : start + size] for start in range(0, len(texts), size)]
 
 
 def _loss_on_records(
@@ -99,12 +100,16 @@ def _loss_on_records(
         return None
     model.eval()
     import torch
+
     total_loss = 0.0
     total_tokens = 0
     with torch.no_grad():
         for batch in _text_batches(texts, batch_size):
             encoded = tokenizer(
-                batch, return_tensors="pt", padding=True, truncation=True,
+                batch,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
                 max_length=max_length,
             )
             input_ids = encoded["input_ids"].to(device)
@@ -177,8 +182,10 @@ def _chat_example(
         encoded = tokenizer(text, return_tensors="pt", truncation=True, max_length=max_length)
         ids = _as_token_ids(encoded["input_ids"])
         return {
-            "input_ids": ids, "labels": list(ids),
-            "format": "raw_fallback", "truncated": len(ids) >= max_length,
+            "input_ids": ids,
+            "labels": list(ids),
+            "format": "raw_fallback",
+            "truncated": len(ids) >= max_length,
             "supervised_tokens": len(ids),
         }
     system = system_prompt or (
@@ -204,8 +211,10 @@ def _chat_example(
         encoded = tokenizer(text, return_tensors="pt", truncation=True, max_length=max_length)
         ids = _as_token_ids(encoded["input_ids"])
         return {
-            "input_ids": ids, "labels": list(ids),
-            "format": "raw_fallback", "truncated": len(ids) >= max_length,
+            "input_ids": ids,
+            "labels": list(ids),
+            "format": "raw_fallback",
+            "truncated": len(ids) >= max_length,
             "supervised_tokens": len(ids),
         }
     if isinstance(full_ids, dict):
@@ -217,9 +226,13 @@ def _chat_example(
     labels = [-100] * prompt_len + list(full_ids[prompt_len:])
     supervised = sum(1 for value in labels if value != -100)
     return {
-        "input_ids": full_ids, "labels": labels, "format": "chat_template",
-        "truncated": len(full_ids) >= max_length, "supervised_tokens": supervised,
-        "prompt_tokens": prompt_len, "total_tokens": len(full_ids),
+        "input_ids": full_ids,
+        "labels": labels,
+        "format": "chat_template",
+        "truncated": len(full_ids) >= max_length,
+        "supervised_tokens": supervised,
+        "prompt_tokens": prompt_len,
+        "total_tokens": len(full_ids),
     }
 
 
@@ -260,7 +273,9 @@ def _behavior_probes(records: list[Any], *, limit: int = 4) -> list[dict[str, An
         criteria: list[str] = []
         for check in checks:
             criterion = str((check or {}).get("criterion") or "")
-            if criterion.startswith("output_contains:") or criterion.startswith("output_not_contains:"):
+            if criterion.startswith("output_contains:") or criterion.startswith(
+                "output_not_contains:"
+            ):
                 if len(criterion) > len("output_contains:"):
                     criteria.append(criterion)
         if objective and criteria:
@@ -298,9 +313,9 @@ def _fixed_behavior_probes() -> list[dict[str, Any]]:
 def _criterion_passes(criterion: str, text: str) -> bool:
     """Check one output criterion using the same semantics as the verifier."""
     if criterion.startswith("output_contains:"):
-        return criterion[len("output_contains:"):] in text
+        return criterion[len("output_contains:") :] in text
     if criterion.startswith("output_not_contains:"):
-        return criterion[len("output_not_contains:"):] not in text
+        return criterion[len("output_not_contains:") :] not in text
     return False
 
 
@@ -360,7 +375,7 @@ def _generate_text(
     finally:
         if previous_cache is not None:
             model.config.use_cache = previous_cache
-    new_tokens = generated[0][input_ids.shape[1]:]
+    new_tokens = generated[0][input_ids.shape[1] :]
     return tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
 
 
@@ -376,7 +391,10 @@ def _behavior_score(
     for probe in probes:
         try:
             text = _generate_text(
-                model, tokenizer, probe["objective"], device=device,
+                model,
+                tokenizer,
+                probe["objective"],
+                device=device,
             )
         except Exception:
             continue
@@ -434,7 +452,15 @@ def _load_runtime():
         from transformers import AutoModelForCausalLM, AutoTokenizer
     except ImportError as exc:
         raise RuntimeError(f"training runtime unavailable: {exc}") from exc
-    return torch, LoraConfig, PeftModel, TaskType, get_peft_model, AutoModelForCausalLM, AutoTokenizer
+    return (
+        torch,
+        LoraConfig,
+        PeftModel,
+        TaskType,
+        get_peft_model,
+        AutoModelForCausalLM,
+        AutoTokenizer,
+    )
 
 
 def train_lora(
@@ -505,49 +531,75 @@ def train_lora(
     base_path = Path(base_model).expanduser().resolve()
     output_path = Path(output_dir).expanduser().resolve()
     base_hash = _sha256_tree(base_path) if base_path.is_dir() else ""
-    init_path = (
-        Path(init_adapter_path).expanduser().resolve()
-        if init_adapter_path else None
-    )
+    init_path = Path(init_adapter_path).expanduser().resolve() if init_adapter_path else None
     if init_path is not None and not init_path.is_dir():
         return TrainingRunEvidence(
-            status="blocked", run_id=run_id, base_model=str(base_path),
-            base_model_hash=base_hash, snapshot_id=snapshot.snapshot_id,
-            snapshot_manifest_hash=snapshot.manifest_hash, adapter_path=None,
-            blockers=("init_adapter_not_found",), mode=mode,
+            status="blocked",
+            run_id=run_id,
+            base_model=str(base_path),
+            base_model_hash=base_hash,
+            snapshot_id=snapshot.snapshot_id,
+            snapshot_manifest_hash=snapshot.manifest_hash,
+            adapter_path=None,
+            blockers=("init_adapter_not_found",),
+            mode=mode,
         )
 
     def _cancelled_evidence() -> TrainingRunEvidence:
         return TrainingRunEvidence(
-            status="cancelled", run_id=run_id, base_model=str(base_path),
-            base_model_hash=base_hash, snapshot_id=snapshot.snapshot_id,
-            snapshot_manifest_hash=snapshot.manifest_hash, adapter_path=None,
-            blockers=("cancelled_by_operator",), mode=mode,
+            status="cancelled",
+            run_id=run_id,
+            base_model=str(base_path),
+            base_model_hash=base_hash,
+            snapshot_id=snapshot.snapshot_id,
+            snapshot_manifest_hash=snapshot.manifest_hash,
+            adapter_path=None,
+            blockers=("cancelled_by_operator",),
+            mode=mode,
             error="cancelled_by_operator",
         )
+
     preflight = check_training_preflight(
         snapshot=snapshot, base_model=base_path, require_gpu=require_gpu
     )
     if mode not in {"lora", "qlora"}:
         return TrainingRunEvidence(
-            status="blocked", run_id=run_id, base_model=str(base_path), base_model_hash=base_hash,
-            snapshot_id=snapshot.snapshot_id, snapshot_manifest_hash=snapshot.manifest_hash,
-            adapter_path=None, blockers=("unsupported_training_mode",), mode=mode,
+            status="blocked",
+            run_id=run_id,
+            base_model=str(base_path),
+            base_model_hash=base_hash,
+            snapshot_id=snapshot.snapshot_id,
+            snapshot_manifest_hash=snapshot.manifest_hash,
+            adapter_path=None,
+            blockers=("unsupported_training_mode",),
+            mode=mode,
         )
     if mode == "qlora":
         try:
             import bitsandbytes  # noqa: F401
         except ImportError:
             return TrainingRunEvidence(
-                status="blocked", run_id=run_id, base_model=str(base_path), base_model_hash=base_hash,
-                snapshot_id=snapshot.snapshot_id, snapshot_manifest_hash=snapshot.manifest_hash,
-                adapter_path=None, blockers=("bitsandbytes_required_for_qlora",), mode=mode,
+                status="blocked",
+                run_id=run_id,
+                base_model=str(base_path),
+                base_model_hash=base_hash,
+                snapshot_id=snapshot.snapshot_id,
+                snapshot_manifest_hash=snapshot.manifest_hash,
+                adapter_path=None,
+                blockers=("bitsandbytes_required_for_qlora",),
+                mode=mode,
             )
     if not preflight.ready:
         return TrainingRunEvidence(
-            status="blocked", run_id=run_id, base_model=str(base_path), base_model_hash=base_hash,
-            snapshot_id=snapshot.snapshot_id, snapshot_manifest_hash=snapshot.manifest_hash,
-            adapter_path=None, blockers=preflight.blockers, mode=mode,
+            status="blocked",
+            run_id=run_id,
+            base_model=str(base_path),
+            base_model_hash=base_hash,
+            snapshot_id=snapshot.snapshot_id,
+            snapshot_manifest_hash=snapshot.manifest_hash,
+            adapter_path=None,
+            blockers=preflight.blockers,
+            mode=mode,
         )
 
     records = experience_store.get_records(snapshot.train_ids)
@@ -560,18 +612,32 @@ def train_lora(
     holdout_texts = [_training_text(record) for record in holdout_records]
     if not all(texts):
         return TrainingRunEvidence(
-            status="blocked", run_id=run_id, base_model=str(base_path), base_model_hash=base_hash,
-            snapshot_id=snapshot.snapshot_id, snapshot_manifest_hash=snapshot.manifest_hash,
-            adapter_path=None, blockers=("verified_records_require_non_empty_training_text",), mode=mode,
+            status="blocked",
+            run_id=run_id,
+            base_model=str(base_path),
+            base_model_hash=base_hash,
+            snapshot_id=snapshot.snapshot_id,
+            snapshot_manifest_hash=snapshot.manifest_hash,
+            adapter_path=None,
+            blockers=("verified_records_require_non_empty_training_text",),
+            mode=mode,
         )
     if not all(holdout_texts):
         return TrainingRunEvidence(
-            status="blocked", run_id=run_id, base_model=str(base_path), base_model_hash=base_hash,
-            snapshot_id=snapshot.snapshot_id, snapshot_manifest_hash=snapshot.manifest_hash,
-            adapter_path=None, blockers=("holdout_records_require_non_empty_training_text",), mode=mode,
+            status="blocked",
+            run_id=run_id,
+            base_model=str(base_path),
+            base_model_hash=base_hash,
+            snapshot_id=snapshot.snapshot_id,
+            snapshot_manifest_hash=snapshot.manifest_hash,
+            adapter_path=None,
+            blockers=("holdout_records_require_non_empty_training_text",),
+            mode=mode,
         )
 
-    torch, LoraConfig, PeftModel, TaskType, get_peft_model, AutoModelForCausalLM, AutoTokenizer = _load_runtime()
+    torch, LoraConfig, PeftModel, TaskType, get_peft_model, AutoModelForCausalLM, AutoTokenizer = (
+        _load_runtime()
+    )
     if _cancelled():
         return _cancelled_evidence()
     _progress("loading_model", records=len(records), holdout_records=len(holdout_records))
@@ -583,7 +649,9 @@ def train_lora(
         tokenizer.pad_token = tokenizer.eos_token
     # Offline load only. No Hub download or remote revision lookup.
     model = AutoModelForCausalLM.from_pretrained(  # nosec B615
-        str(base_path), local_files_only=True, dtype=dtype,
+        str(base_path),
+        local_files_only=True,
+        dtype=dtype,
     ).to(device)
     model.config.use_cache = False
     if init_path is not None:
@@ -595,29 +663,38 @@ def train_lora(
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             return TrainingRunEvidence(
-                status="blocked", run_id=run_id, base_model=str(base_path),
-                base_model_hash=base_hash, snapshot_id=snapshot.snapshot_id,
-                snapshot_manifest_hash=snapshot.manifest_hash, adapter_path=None,
-                blockers=("init_adapter_load_failed",), mode=mode, error=str(exc),
+                status="blocked",
+                run_id=run_id,
+                base_model=str(base_path),
+                base_model_hash=base_hash,
+                snapshot_id=snapshot.snapshot_id,
+                snapshot_manifest_hash=snapshot.manifest_hash,
+                adapter_path=None,
+                blockers=("init_adapter_load_failed",),
+                mode=mode,
+                error=str(exc),
             )
         model.config.use_cache = False
     chat_examples: list[dict[str, Any]] = []
     if chat_template:
         for record in records:
             response = _assistant_target(record)
-            chat_examples.append(_chat_example(
-                tokenizer,
-                getattr(record, "objective", ""),
-                str(response),
-                max_length=max_length,
-                system_prompt=system_prompt,
-                enable_thinking=enable_thinking,
-            ))
+            chat_examples.append(
+                _chat_example(
+                    tokenizer,
+                    getattr(record, "objective", ""),
+                    str(response),
+                    max_length=max_length,
+                    system_prompt=system_prompt,
+                    enable_thinking=enable_thinking,
+                )
+            )
         if p116_class_focused:
             # Isolated P1.16 mode: replace targets with minimal JSON and align
             # the boolean value token positions on the exact chat sequence.
             from synapse.learning.p116_contract import (
-                align_class_tokens, parse_minimal_verdict,
+                align_class_tokens,
+                parse_minimal_verdict,
             )
 
             for record, example in zip(records, chat_examples):
@@ -625,10 +702,15 @@ def train_lora(
                 correct = parse_minimal_verdict(response)
                 if correct is None:
                     return TrainingRunEvidence(
-                        status="blocked", run_id=run_id, base_model=str(base_path),
-                        base_model_hash=base_hash, snapshot_id=snapshot.snapshot_id,
-                        snapshot_manifest_hash=snapshot.manifest_hash, adapter_path=None,
-                        blockers=("p116_minimal_target_required",), mode=mode,
+                        status="blocked",
+                        run_id=run_id,
+                        base_model=str(base_path),
+                        base_model_hash=base_hash,
+                        snapshot_id=snapshot.snapshot_id,
+                        snapshot_manifest_hash=snapshot.manifest_hash,
+                        adapter_path=None,
+                        blockers=("p116_minimal_target_required",),
+                        mode=mode,
                     )
                 aligned = align_class_tokens(
                     tokenizer=tokenizer,
@@ -645,10 +727,15 @@ def train_lora(
                 example["truncated"] = False
         if not any(item["supervised_tokens"] > 0 for item in chat_examples):
             return TrainingRunEvidence(
-                status="blocked", run_id=run_id, base_model=str(base_path),
-                base_model_hash=base_hash, snapshot_id=snapshot.snapshot_id,
-                snapshot_manifest_hash=snapshot.manifest_hash, adapter_path=None,
-                blockers=("no_supervised_tokens_in_chat_template",), mode=mode,
+                status="blocked",
+                run_id=run_id,
+                base_model=str(base_path),
+                base_model_hash=base_hash,
+                snapshot_id=snapshot.snapshot_id,
+                snapshot_manifest_hash=snapshot.manifest_hash,
+                adapter_path=None,
+                blockers=("no_supervised_tokens_in_chat_template",),
+                mode=mode,
             )
     if _cancelled():
         return _cancelled_evidence()
@@ -656,9 +743,15 @@ def train_lora(
     holdout_loss_before = _loss_on_records(model, tokenizer, holdout_records, device, max_length)
     if holdout_loss_before is None:
         return TrainingRunEvidence(
-            status="blocked", run_id=run_id, base_model=str(base_path), base_model_hash=base_hash,
-            snapshot_id=snapshot.snapshot_id, snapshot_manifest_hash=snapshot.manifest_hash,
-            adapter_path=None, blockers=("holdout_metric_unavailable",), mode=mode,
+            status="blocked",
+            run_id=run_id,
+            base_model=str(base_path),
+            base_model_hash=base_hash,
+            snapshot_id=snapshot.snapshot_id,
+            snapshot_manifest_hash=snapshot.manifest_hash,
+            adapter_path=None,
+            blockers=("holdout_metric_unavailable",),
+            mode=mode,
         )
     # Measure real answering behaviour on deterministic holdout probes before
     # any weights change. Lower loss alone can hide memorization that breaks
@@ -669,7 +762,8 @@ def train_lora(
             behavioral_probes.append(probe)
     behavioral_before = (
         _behavior_score(model, tokenizer, behavioral_probes, device=device)
-        if behavioral_probes else None
+        if behavioral_probes
+        else None
     )
     if init_path is None:
         target_modules = ["q_proj", "v_proj"]
@@ -678,8 +772,12 @@ def train_lora(
         if not target_modules:
             raise RuntimeError("could not identify q_proj/v_proj LoRA target modules")
         peft_config = LoraConfig(
-            r=8, lora_alpha=16, lora_dropout=0.05, bias="none",
-            task_type=TaskType.CAUSAL_LM, target_modules=target_modules,
+            r=8,
+            lora_alpha=16,
+            lora_dropout=0.05,
+            bias="none",
+            task_type=TaskType.CAUSAL_LM,
+            target_modules=target_modules,
         )
         model = get_peft_model(model, peft_config)
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -696,9 +794,14 @@ def train_lora(
             formatted = LocalTransformersProvider._format_prompt(
                 tokenizer, prompt, enable_thinking=enable_thinking
             )
-            class_probe_before.append(class_preference(
-                model=model, tokenizer=tokenizer, prompt_text=formatted, device=device,
-            ))
+            class_probe_before.append(
+                class_preference(
+                    model=model,
+                    tokenizer=tokenizer,
+                    prompt_text=formatted,
+                    device=device,
+                )
+            )
         if previous_mode:
             model.train()
     # Micro-batching keeps the forward/backward graph small. Gradient
@@ -715,7 +818,9 @@ def train_lora(
     if accumulate <= 0:
         accumulate = len(batches)
     accumulate = max(1, min(accumulate, len(batches)))
-    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=learning_rate)
+    optimizer = torch.optim.AdamW(
+        (p for p in model.parameters() if p.requires_grad), lr=learning_rate
+    )
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     initial_params = [p.detach().clone() for p in trainable_params]
     model.train()
@@ -731,20 +836,29 @@ def train_lora(
         ),
         "sample_token_ids": chat_examples[0]["input_ids"][:24] if chat_examples else [],
         "sample_labels": chat_examples[0]["labels"][:24] if chat_examples else [],
-        "grad_norms": [], "nonzero_grad_counts": [], "lora_delta_norms": [],
+        "grad_norms": [],
+        "nonzero_grad_counts": [],
+        "lora_delta_norms": [],
         "losses": [],
         "class_preference_before": class_probe_before,
         "class_preference_after": [],
-        "p116": ({
-            "alpha": p116_alpha,
-            "class_token_fraction": (
-                sum(e.get("class_token_fraction", 0) for e in chat_examples)
-                / max(1, len(chat_examples))
-            ),
-            "checkpoints": {},
-            "class_losses": [], "nonclass_losses": [],
-            "total_losses": [], "weighted_class": [], "weighted_nonclass": [],
-        } if p116_class_focused else None),
+        "p116": (
+            {
+                "alpha": p116_alpha,
+                "class_token_fraction": (
+                    sum(e.get("class_token_fraction", 0) for e in chat_examples)
+                    / max(1, len(chat_examples))
+                ),
+                "checkpoints": {},
+                "class_losses": [],
+                "nonclass_losses": [],
+                "total_losses": [],
+                "weighted_class": [],
+                "weighted_nonclass": [],
+            }
+            if p116_class_focused
+            else None
+        ),
     }
     if chat_examples and chat_template:
         from synapse.learning.label_diagnostics import supervised_token_audit
@@ -752,15 +866,19 @@ def train_lora(
         diagnostics["supervised_audits"] = []
         for example in chat_examples[:4]:
             prompt_ids = [
-                token for token, label in zip(example["input_ids"], example["labels"])
+                token
+                for token, label in zip(example["input_ids"], example["labels"])
                 if label == -100
             ]
-            diagnostics["supervised_audits"].append(supervised_token_audit(
-                tokenizer=tokenizer,
-                prompt_text=tokenizer.decode(prompt_ids, skip_special_tokens=False),
-                response_text="",
-                input_ids=example["input_ids"], labels=example["labels"],
-            ))
+            diagnostics["supervised_audits"].append(
+                supervised_token_audit(
+                    tokenizer=tokenizer,
+                    prompt_text=tokenizer.decode(prompt_ids, skip_special_tokens=False),
+                    response_text="",
+                    input_ids=example["input_ids"],
+                    labels=example["labels"],
+                )
+            )
     # Class-token loss isolates the gradient signal on the boolean literal
     # from loss on the JSON skeleton / explanation text. It is a read-only
     # diagnostic: it never changes what the optimizer sees.
@@ -785,32 +903,41 @@ def train_lora(
                 cursor += 1
                 if chat_examples:
                     offset = (cursor - 1) % len(chat_examples)
-                    chosen = chat_examples[offset:offset + micro_batch_size]
+                    chosen = chat_examples[offset : offset + micro_batch_size]
                     if not chosen:
                         chosen = chat_examples[:micro_batch_size]
-                    encoded = _collate_chat(chosen, tokenizer.pad_token_id or tokenizer.eos_token_id)
+                    encoded = _collate_chat(
+                        chosen, tokenizer.pad_token_id or tokenizer.eos_token_id
+                    )
                 else:
                     batch = batches[cursor % len(batches)]
                     encoded = tokenizer(
-                        batch, return_tensors="pt", padding=True, truncation=True,
+                        batch,
+                        return_tensors="pt",
+                        padding=True,
+                        truncation=True,
                         max_length=max_length,
                     )
-                    encoded["labels"] = _masked_labels(encoded["input_ids"], encoded["attention_mask"])
+                    encoded["labels"] = _masked_labels(
+                        encoded["input_ids"], encoded["attention_mask"]
+                    )
                 input_ids = encoded["input_ids"].to(device)
                 attention_mask = encoded["attention_mask"].to(device)
                 labels = encoded["labels"].to(device)
                 output = model(
-                    input_ids=input_ids, attention_mask=attention_mask, labels=labels,
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    labels=labels,
                 )
                 if p116_class_focused:
                     from synapse.learning.p116_loss import class_focused_loss
 
-                    per_sample_positions = [
-                        item.get("class_positions", []) for item in chosen
-                    ]
+                    per_sample_positions = [item.get("class_positions", []) for item in chosen]
                     p116_out = class_focused_loss(
-                        logits=output.logits, labels=labels,
-                        class_positions=per_sample_positions, alpha=p116_alpha,
+                        logits=output.logits,
+                        labels=labels,
+                        class_positions=per_sample_positions,
+                        alpha=p116_alpha,
                     )
                     loss = p116_out["loss"]
                     p116 = diagnostics["p116"]
@@ -837,9 +964,14 @@ def train_lora(
                 step_losses.append(float(loss.detach().cpu().item()))
             grads = [p.grad for p in trainable_params if p.grad is not None]
             if grads:
-                diagnostics["grad_norms"].append(round(
-                    float(torch.stack([g.detach().float().norm() for g in grads]).norm().item()), 6
-                ))
+                diagnostics["grad_norms"].append(
+                    round(
+                        float(
+                            torch.stack([g.detach().float().norm() for g in grads]).norm().item()
+                        ),
+                        6,
+                    )
+                )
                 diagnostics["nonzero_grad_counts"].append(
                     int(sum(int((g.detach() != 0).sum().item()) for g in grads))
                 )
@@ -847,10 +979,21 @@ def train_lora(
                 # optional gradient clipping for stability; does not change data/targets
                 torch.nn.utils.clip_grad_norm_(trainable_params, float(max_grad_norm))
             optimizer.step()
-            diagnostics["lora_delta_norms"].append(round(float(torch.stack([
-                (p.detach().float() - initial.detach().float()).norm()
-                for p, initial in zip(trainable_params, initial_params)
-            ]).norm().item()), 6))
+            diagnostics["lora_delta_norms"].append(
+                round(
+                    float(
+                        torch.stack(
+                            [
+                                (p.detach().float() - initial.detach().float()).norm()
+                                for p, initial in zip(trainable_params, initial_params)
+                            ]
+                        )
+                        .norm()
+                        .item()
+                    ),
+                    6,
+                )
+            )
             final_loss = sum(step_losses) / len(step_losses)
             diagnostics["losses"].append(round(float(final_loss), 6))
             if class_token_losses:
@@ -866,14 +1009,17 @@ def train_lora(
                         round(p116["class_losses"][-1], 6) if p116["class_losses"] else None
                     ),
                     "loss_nonclass": (
-                        round(p116["nonclass_losses"][-1], 6)
-                        if p116["nonclass_losses"] else None
+                        round(p116["nonclass_losses"][-1], 6) if p116["nonclass_losses"] else None
                     ),
                     "lora_delta": diagnostics["lora_delta_norms"][-1],
-                    "grad_norm": diagnostics["grad_norms"][-1] if diagnostics["grad_norms"] else None,
+                    "grad_norm": (
+                        diagnostics["grad_norms"][-1] if diagnostics["grad_norms"] else None
+                    ),
                 }
             _progress(
-                "training", step=step_index + 1, steps=total_steps,
+                "training",
+                step=step_index + 1,
+                steps=total_steps,
                 loss=final_loss,
             )
         if diagnose_class and diagnostic_prompts:
@@ -886,9 +1032,14 @@ def train_lora(
                 formatted = LocalTransformersProvider._format_prompt(
                     tokenizer, prompt, enable_thinking=enable_thinking
                 )
-                diagnostics["class_preference_after"].append(class_preference(
-                    model=model, tokenizer=tokenizer, prompt_text=formatted, device=device,
-                ))
+                diagnostics["class_preference_after"].append(
+                    class_preference(
+                        model=model,
+                        tokenizer=tokenizer,
+                        prompt_text=formatted,
+                        device=device,
+                    )
+                )
             if previous_mode:
                 model.train()
         if _cancelled():
@@ -907,12 +1058,17 @@ def train_lora(
         gc.collect()
         # Offline load only. No Hub download or remote revision lookup.
         reload_base = AutoModelForCausalLM.from_pretrained(  # nosec B615
-            str(base_path), local_files_only=True, dtype=dtype,
+            str(base_path),
+            local_files_only=True,
+            dtype=dtype,
         ).to(device)
         reloaded = PeftModel.from_pretrained(reload_base, str(output_path), is_trainable=False)
         reloaded.eval()
         probe_encoded = tokenizer(
-            batches[0], return_tensors="pt", padding=True, truncation=True,
+            batches[0],
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
             max_length=max_length,
         )
         probe_ids = probe_encoded["input_ids"].to(device)[:, :8]
@@ -921,12 +1077,15 @@ def train_lora(
             probe = reloaded(input_ids=probe_ids, attention_mask=probe_mask)
         if not torch.isfinite(probe.logits).all():
             raise RuntimeError("reloaded adapter produced non-finite logits")
-        holdout_loss_after = _loss_on_records(reloaded, tokenizer, holdout_records, device, max_length)
+        holdout_loss_after = _loss_on_records(
+            reloaded, tokenizer, holdout_records, device, max_length
+        )
         if holdout_loss_after is None:
             raise RuntimeError("holdout metric unavailable after reload")
         behavioral_after = (
             _behavior_score(reloaded, tokenizer, behavioral_probes, device=device)
-            if behavioral_probes else None
+            if behavioral_probes
+            else None
         )
         promoted, promotion_gate, promotion_status = _promotion_decision(
             holdout_loss_before=holdout_loss_before,
@@ -936,7 +1095,8 @@ def train_lora(
             behavioral_after=behavioral_after,
         )
         behavioral_gate = (
-            "not_available" if not behavioral_probes
+            "not_available"
+            if not behavioral_probes
             else (
                 "behavioral_regression"
                 if int(behavioral_after or 0) < int(behavioral_before or 0)
@@ -944,20 +1104,28 @@ def train_lora(
             )
         )
         manifest = {
-            "run_id": run_id, "mode": mode, "base_model": str(base_path),
-            "base_model_hash": base_hash, "adapter_hash": adapter_hash,
-            "snapshot_id": snapshot.snapshot_id, "snapshot_manifest_hash": snapshot.manifest_hash,
-            "trainable_parameter_count": trainable, "total_parameter_count": total,
+            "run_id": run_id,
+            "mode": mode,
+            "base_model": str(base_path),
+            "base_model_hash": base_hash,
+            "adapter_hash": adapter_hash,
+            "snapshot_id": snapshot.snapshot_id,
+            "snapshot_manifest_hash": snapshot.manifest_hash,
+            "trainable_parameter_count": trainable,
+            "total_parameter_count": total,
             "created_at": datetime.now(UTC).isoformat(),
             "duration_seconds": round(time.monotonic() - started, 3),
             "device": device,
             "records": len(records),
             "holdout_records": len(holdout_records),
-            "steps": total_steps, "final_loss": final_loss,
+            "steps": total_steps,
+            "final_loss": final_loss,
             "micro_batch_size": micro_batch_size,
             "gradient_accumulation_steps": accumulate,
-            "holdout_metric": "causal_lm_loss", "holdout_loss_before": holdout_loss_before,
-            "holdout_loss_after": holdout_loss_after, "promotion_gate": promotion_gate,
+            "holdout_metric": "causal_lm_loss",
+            "holdout_loss_before": holdout_loss_before,
+            "holdout_loss_after": holdout_loss_after,
+            "promotion_gate": promotion_gate,
             "promotion_status": promotion_status,
             "behavioral_probes": len(behavioral_probes),
             "behavioral_passed_before": behavioral_before,
@@ -976,24 +1144,41 @@ def train_lora(
         )
         _progress("completed", steps=total_steps, final_loss=final_loss)
         return TrainingRunEvidence(
-            status="completed", run_id=run_id, base_model=str(base_path), base_model_hash=base_hash,
-            snapshot_id=snapshot.snapshot_id, snapshot_manifest_hash=snapshot.manifest_hash,
-            adapter_path=str(output_path), trainable_parameter_count=trainable,
-            total_parameter_count=total, steps=total_steps, final_loss=final_loss,
-            holdout_loss_before=holdout_loss_before, holdout_loss_after=holdout_loss_after,
-            holdout_metric="causal_lm_loss", promotion_gate=promotion_gate,
+            status="completed",
+            run_id=run_id,
+            base_model=str(base_path),
+            base_model_hash=base_hash,
+            snapshot_id=snapshot.snapshot_id,
+            snapshot_manifest_hash=snapshot.manifest_hash,
+            adapter_path=str(output_path),
+            trainable_parameter_count=trainable,
+            total_parameter_count=total,
+            steps=total_steps,
+            final_loss=final_loss,
+            holdout_loss_before=holdout_loss_before,
+            holdout_loss_after=holdout_loss_after,
+            holdout_metric="causal_lm_loss",
+            promotion_gate=promotion_gate,
             promotion_status=promotion_status,
             behavioral_probes=len(behavioral_probes),
             behavioral_passed_before=behavioral_before,
             behavioral_passed_after=behavioral_after,
             behavioral_gate=behavioral_gate,
-            reload_forward_pass=True, mode=mode, diagnostics=diagnostics,
+            reload_forward_pass=True,
+            mode=mode,
+            diagnostics=diagnostics,
         )
     except Exception as exc:
         return TrainingRunEvidence(
-            status="failed", run_id=run_id, base_model=str(base_path), base_model_hash=base_hash,
-            snapshot_id=snapshot.snapshot_id, snapshot_manifest_hash=snapshot.manifest_hash,
-            adapter_path=None, mode=mode, error=str(exc),
+            status="failed",
+            run_id=run_id,
+            base_model=str(base_path),
+            base_model_hash=base_hash,
+            snapshot_id=snapshot.snapshot_id,
+            snapshot_manifest_hash=snapshot.manifest_hash,
+            adapter_path=None,
+            mode=mode,
+            error=str(exc),
         )
 
 

@@ -4,6 +4,7 @@ Deliberately READ-ONLY: never downloads, never activates, never changes
 production selection. Computes honest evidence about the candidate's
 availability in the current environment.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -102,7 +103,13 @@ def analyze(*, registry_root: str | None = None) -> CandidateEvidence:
 
 
 __all__ = [
-    "EXPECTED_SUFFIX", "HF_URL", "MODEL_ID", "PROTOCOL_VERSION",
-    "CandidateEvidence", "analyze", "gguf_runtime_supported",
-    "local_candidate_name", "ollama_probe_available",
+    "EXPECTED_SUFFIX",
+    "HF_URL",
+    "MODEL_ID",
+    "PROTOCOL_VERSION",
+    "CandidateEvidence",
+    "analyze",
+    "gguf_runtime_supported",
+    "local_candidate_name",
+    "ollama_probe_available",
 ]

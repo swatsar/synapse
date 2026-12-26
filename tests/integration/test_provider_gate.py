@@ -45,19 +45,14 @@ def gated(monkeypatch, tmp_path):
     )
     service.credential_store = credentials
     register_platform_actions(service)
-    monkeypatch.setattr(
-        "synapse.api.invocation_service.get_invocation_service", lambda: service
-    )
+    monkeypatch.setattr("synapse.api.invocation_service.get_invocation_service", lambda: service)
     # Each case needs its own request budget on the shared test app.
     app.state.rate_limiter.reset()
     return service, TestClient(app)
 
 
 def _approve(service, action_key):
-    rows = [
-        row for row in service.approvals.list("pending")
-        if row["action_key"] == action_key
-    ]
+    rows = [row for row in service.approvals.list("pending") if row["action_key"] == action_key]
     assert rows
     service.approvals.approve(rows[0]["id"])
     return rows[0]["id"]
@@ -78,9 +73,7 @@ async def test_secret_token_keeps_raw_api_key_out_of_ledger_and_response(gated, 
 
     monkeypatch.setattr(staging_module, "stage_secret", capturing_stage)
     executor = AsyncMock(return_value={"id": "test-provider", "name": "Test"})
-    monkeypatch.setattr(
-        "synapse.api.routes.providers.provider_service.create_provider", executor
-    )
+    monkeypatch.setattr("synapse.api.routes.providers.provider_service.create_provider", executor)
     raw_key = "sk-super-secret-token-12345"
 
     pending = client.post(
@@ -192,9 +185,7 @@ def test_local_only_cannot_be_relaxed_by_a_routing_change(gated, monkeypatch):
     monkeypatch.setenv("SYNAPSE_LOCAL_ONLY", "1")
     service, client = gated
 
-    pending = client.put(
-        "/api/v1/runtime-config", json={"fallback_order": "openai,ollama"}
-    )
+    pending = client.put("/api/v1/runtime-config", json={"fallback_order": "openai,ollama"})
     assert pending.status_code == 403
     approval_id = pending.json()["detail"]["approval_id"]
     service.approvals.approve(approval_id)
@@ -207,9 +198,7 @@ def test_local_only_cannot_be_relaxed_by_a_routing_change(gated, monkeypatch):
     assert blocked.status_code == 502
     assert "local-only" in blocked.json()["detail"]["error"]
 
-    pending_local = client.put(
-        "/api/v1/runtime-config", json={"fallback_order": "ollama"}
-    )
+    pending_local = client.put("/api/v1/runtime-config", json={"fallback_order": "ollama"})
     service.approvals.approve(pending_local.json()["detail"]["approval_id"])
     accepted = client.put(
         "/api/v1/runtime-config",
@@ -223,9 +212,7 @@ def test_local_only_cannot_be_relaxed_by_a_routing_change(gated, monkeypatch):
     assert accepted.json()["values"]["fallback_order"] == "ollama"
 
 
-def test_cross_tenant_provider_update_cannot_reach_another_tenants_profile(
-    gated, monkeypatch
-):
+def test_cross_tenant_provider_update_cannot_reach_another_tenants_profile(gated, monkeypatch):
     service, _ = gated
     seen = []
 
@@ -236,7 +223,12 @@ def test_cross_tenant_provider_update_cannot_reach_another_tenants_profile(
     monkeypatch.setattr(
         "synapse.api.routes.providers.provider_service.update_provider", fake_update
     )
-    from synapse.core.invocation import ApprovalReference, InvocationRequest, Principal, action_fingerprint
+    from synapse.core.invocation import (
+        ApprovalReference,
+        InvocationRequest,
+        Principal,
+        action_fingerprint,
+    )
 
     params = {
         "provider_id": "tenant-a-provider",

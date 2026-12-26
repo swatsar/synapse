@@ -4,6 +4,7 @@ Experience is evidence for evaluation and dataset construction. A record is
 eligible for training only when execution and independent verification are
 both explicit; a successful executor receipt alone is not a verifier result.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -134,11 +135,12 @@ class ExperienceStore:
             # The store is opened by the lifespan thread but written by HTTP
             # request threads and the autonomy worker.
             self._db = sqlite3.connect(
-                self.db_path, check_same_thread=False, timeout=30.0,
+                self.db_path,
+                check_same_thread=False,
+                timeout=30.0,
             )
             self._db.row_factory = sqlite3.Row
-            self._db.execute(
-                """CREATE TABLE IF NOT EXISTS experiences (
+            self._db.execute("""CREATE TABLE IF NOT EXISTS experiences (
                     experience_id TEXT PRIMARY KEY,
                     record_hash TEXT NOT NULL UNIQUE,
                     task_id TEXT NOT NULL DEFAULT '',
@@ -148,8 +150,7 @@ class ExperienceStore:
                     eligibility TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     payload_json TEXT NOT NULL
-                )"""
-            )
+                )""")
             self._migrate_task_id_column()
             self._db.commit()
         return self._db
@@ -157,13 +158,9 @@ class ExperienceStore:
     def _migrate_task_id_column(self) -> None:
         """Add the indexed task_id column to stores created by older builds."""
         assert self._db is not None
-        columns = {
-            row[1] for row in self._db.execute("PRAGMA table_info(experiences)")
-        }
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(experiences)")}
         if "task_id" not in columns:
-            self._db.execute(
-                "ALTER TABLE experiences ADD COLUMN task_id TEXT NOT NULL DEFAULT ''"
-            )
+            self._db.execute("ALTER TABLE experiences ADD COLUMN task_id TEXT NOT NULL DEFAULT ''")
             rows = self._db.execute(
                 "SELECT experience_id, payload_json FROM experiences"
             ).fetchall()
@@ -177,8 +174,7 @@ class ExperienceStore:
                     (str(payload.get("task_id") or ""), row[0]),
                 )
         self._db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_experiences_task_id "
-            "ON experiences(task_id)"
+            "CREATE INDEX IF NOT EXISTS idx_experiences_task_id " "ON experiences(task_id)"
         )
 
     def close(self) -> None:
@@ -244,12 +240,16 @@ class ExperienceStore:
                 identities.add("text:" + training_fingerprint(text))
             else:
                 identities.add(
-                    "record:" + str(payload.get("record_hash") or payload.get("experience_id") or "")
+                    "record:"
+                    + str(payload.get("record_hash") or payload.get("experience_id") or "")
                 )
         return identities
 
     def training_identities(
-        self, *, verified_only: bool = False, limit: int = 10000,
+        self,
+        *,
+        verified_only: bool = False,
+        limit: int = 10000,
     ) -> set[str]:
         """Return dedup identities for stored training texts.
 
@@ -258,7 +258,9 @@ class ExperienceStore:
         """
         with self._lock:
             return self._training_identities_locked(
-                self._connect(), verified_only=verified_only, limit=limit,
+                self._connect(),
+                verified_only=verified_only,
+                limit=limit,
             )
 
     def count_distinct_training(self, *, verified_only: bool = False) -> int:
@@ -279,7 +281,9 @@ class ExperienceStore:
         with self._lock:
             db = self._connect()
             existing = self._training_identities_locked(
-                db, verified_only=verified_only, limit=100000,
+                db,
+                verified_only=verified_only,
+                limit=100000,
             )
             accepted: list[ExperienceRecord] = []
             skipped: list[ExperienceRecord] = []
@@ -294,7 +298,9 @@ class ExperienceStore:
             db.commit()
             return accepted, skipped
 
-    def list_records(self, *, verified_only: bool = False, limit: int = 1000) -> list[ExperienceRecord]:
+    def list_records(
+        self, *, verified_only: bool = False, limit: int = 1000
+    ) -> list[ExperienceRecord]:
         with self._lock:
             db = self._connect()
             query = "SELECT payload_json FROM experiences"
@@ -318,9 +324,10 @@ class ExperienceStore:
                 f"SELECT payload_json FROM experiences WHERE experience_id IN ({placeholders})",  # nosec B608
                 list(experience_ids),
             ).fetchall()
-            records = {record.experience_id: record for record in (
-                ExperienceRecord.from_dict(json.loads(row[0])) for row in rows
-            )}
+            records = {
+                record.experience_id: record
+                for record in (ExperienceRecord.from_dict(json.loads(row[0])) for row in rows)
+            }
             return [records[record_id] for record_id in experience_ids if record_id in records]
 
     def latest_for_task(self, task_id: str) -> ExperienceRecord | None:
@@ -357,10 +364,7 @@ class ExperienceStore:
             if record is None:
                 return None
             feedback = dict(record.feedback)
-            candidate = (
-                feedback.get("training_text")
-                or feedback.get("candidate_training_text")
-            )
+            candidate = feedback.get("training_text") or feedback.get("candidate_training_text")
             feedback["human_feedback"] = {
                 "passed": bool(passed),
                 "note": note or "",

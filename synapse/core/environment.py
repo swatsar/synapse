@@ -3,6 +3,7 @@
 Implements SYSTEM_SPEC_v3.1 - Environment Abstraction.
 With comprehensive audit logging.
 """
+
 import platform
 import shlex
 import subprocess
@@ -19,6 +20,7 @@ from synapse.observability.logger import audit
 
 class OSType(str, Enum):
     """Operating system types."""
+
     WINDOWS = "windows"
     LINUX = "linux"
     MACOS = "macos"
@@ -66,7 +68,7 @@ class LinuxAdapter(EnvironmentAdapter):
             event="command_execution_started",
             command=command[:100],
             timeout=timeout,
-            protocol_version=PROTOCOL_VERSION
+            protocol_version=PROTOCOL_VERSION,
         )
 
         try:
@@ -75,14 +77,14 @@ class LinuxAdapter(EnvironmentAdapter):
                 shell=False,
                 capture_output=True,
                 text=True,
-                timeout=timeout
+                timeout=timeout,
             )
 
             # Audit: command execution completed
             audit(
                 event="command_execution_completed",
                 return_code=result.returncode,
-                protocol_version=PROTOCOL_VERSION
+                protocol_version=PROTOCOL_VERSION,
             )
 
             return {
@@ -90,20 +92,16 @@ class LinuxAdapter(EnvironmentAdapter):
                 "stdout": result.stdout,
                 "stderr": result.stderr,
                 "return_code": result.returncode,
-                "protocol_version": PROTOCOL_VERSION
+                "protocol_version": PROTOCOL_VERSION,
             }
         except Exception as e:
             # Audit: command execution failed
             audit(
                 event="command_execution_failed",
                 error=str(e)[:200],
-                protocol_version=PROTOCOL_VERSION
+                protocol_version=PROTOCOL_VERSION,
             )
-            return {
-                "success": False,
-                "error": str(e),
-                "protocol_version": PROTOCOL_VERSION
-            }
+            return {"success": False, "error": str(e), "protocol_version": PROTOCOL_VERSION}
 
     async def get_os_info(self) -> dict:
         """Get Linux OS information."""
@@ -112,7 +110,7 @@ class LinuxAdapter(EnvironmentAdapter):
             "system": platform.system(),
             "release": platform.release(),
             "version": platform.version(),
-            "protocol_version": PROTOCOL_VERSION
+            "protocol_version": PROTOCOL_VERSION,
         }
 
 
@@ -126,7 +124,7 @@ class MacOSAdapter(LinuxAdapter):
             "system": platform.system(),
             "release": platform.release(),
             "version": platform.version(),
-            "protocol_version": PROTOCOL_VERSION
+            "protocol_version": PROTOCOL_VERSION,
         }
 
 
@@ -157,7 +155,7 @@ class WindowsAdapter(EnvironmentAdapter):
             event="command_execution_started",
             command=command[:100],
             timeout=timeout,
-            protocol_version=PROTOCOL_VERSION
+            protocol_version=PROTOCOL_VERSION,
         )
 
         try:
@@ -166,14 +164,14 @@ class WindowsAdapter(EnvironmentAdapter):
                 shell=False,
                 capture_output=True,
                 text=True,
-                timeout=timeout
+                timeout=timeout,
             )
 
             # Audit: command execution completed
             audit(
                 event="command_execution_completed",
                 return_code=result.returncode,
-                protocol_version=PROTOCOL_VERSION
+                protocol_version=PROTOCOL_VERSION,
             )
 
             return {
@@ -181,20 +179,16 @@ class WindowsAdapter(EnvironmentAdapter):
                 "stdout": result.stdout,
                 "stderr": result.stderr,
                 "return_code": result.returncode,
-                "protocol_version": PROTOCOL_VERSION
+                "protocol_version": PROTOCOL_VERSION,
             }
         except Exception as e:
             # Audit: command execution failed
             audit(
                 event="command_execution_failed",
                 error=str(e)[:200],
-                protocol_version=PROTOCOL_VERSION
+                protocol_version=PROTOCOL_VERSION,
             )
-            return {
-                "success": False,
-                "error": str(e),
-                "protocol_version": PROTOCOL_VERSION
-            }
+            return {"success": False, "error": str(e), "protocol_version": PROTOCOL_VERSION}
 
     async def get_os_info(self) -> dict:
         """Get Windows OS information."""
@@ -203,7 +197,7 @@ class WindowsAdapter(EnvironmentAdapter):
             "system": platform.system(),
             "release": platform.release(),
             "version": platform.version(),
-            "protocol_version": PROTOCOL_VERSION
+            "protocol_version": PROTOCOL_VERSION,
         }
 
 
@@ -212,11 +206,7 @@ def get_environment_adapter() -> EnvironmentAdapter:
     system = platform.system()
 
     # Audit: environment adapter requested
-    audit(
-        event="environment_adapter_requested",
-        system=system,
-        protocol_version=PROTOCOL_VERSION
-    )
+    audit(event="environment_adapter_requested", system=system, protocol_version=PROTOCOL_VERSION)
 
     if system == "Windows":
         adapter = WindowsAdapter()
@@ -229,7 +219,7 @@ def get_environment_adapter() -> EnvironmentAdapter:
     audit(
         event="environment_adapter_created",
         adapter_type=type(adapter).__name__,
-        protocol_version=PROTOCOL_VERSION
+        protocol_version=PROTOCOL_VERSION,
     )
 
     return adapter

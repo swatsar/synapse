@@ -56,7 +56,8 @@ if Path("/workspace/input/wait").exists():
 sys.argv = ["/workspace/input/entry.py", "/workspace/output"]
 runpy.run_path(sys.argv[0], run_name="__main__")
 """,
-            encoding="utf-8", newline="\n",
+            encoding="utf-8",
+            newline="\n",
         )
         probe.chmod(0o755)
     return result
@@ -64,7 +65,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
 def test_command_has_hardened_flags(monkeypatch, contract):
     monkeypatch.setenv("SYNAPSE_TRAINING_SANDBOX_IMAGE", contract.runtime_image)
-    monkeypatch.setattr(DockerTrainingSandbox, "docker_binary", staticmethod(lambda: "/usr/bin/docker"))
+    monkeypatch.setattr(
+        DockerTrainingSandbox, "docker_binary", staticmethod(lambda: "/usr/bin/docker")
+    )
     sandbox = DockerTrainingSandbox()
     command = sandbox.build_command(contract)
     joined = " ".join(command)
@@ -90,7 +93,9 @@ def test_command_has_hardened_flags(monkeypatch, contract):
 
 def test_unpinned_image_is_refused(monkeypatch):
     monkeypatch.setenv("SYNAPSE_TRAINING_SANDBOX_IMAGE", "registry.example.invalid/training:latest")
-    monkeypatch.setattr(DockerTrainingSandbox, "docker_binary", staticmethod(lambda: "/usr/bin/docker"))
+    monkeypatch.setattr(
+        DockerTrainingSandbox, "docker_binary", staticmethod(lambda: "/usr/bin/docker")
+    )
     monkeypatch.setenv("SYNAPSE_TRAINING_REQUIRE_PINNED_IMAGE", "1")
     assert DockerTrainingSandbox().available() is False
 

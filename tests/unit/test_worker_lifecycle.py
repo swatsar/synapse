@@ -1,4 +1,5 @@
 """Worker subprocesses must not outlive the server that owns them."""
+
 from __future__ import annotations
 
 import asyncio
@@ -32,7 +33,9 @@ def handler():
 """
     task = asyncio.create_task(
         IsolatedWorkerBackend().run_skill(
-            "cancel_test", source, isolation_level="subprocess",
+            "cancel_test",
+            source,
+            isolation_level="subprocess",
         )
     )
     for _ in range(200):

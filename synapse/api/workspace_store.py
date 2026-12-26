@@ -4,6 +4,7 @@ The UI store is deliberately separate from the agent's semantic memory. It uses
 only the Python standard library and one short-lived SQLite connection per
 operation, so requests and uvicorn worker threads never share a connection.
 """
+
 from __future__ import annotations
 
 import json
@@ -197,14 +198,12 @@ class WorkspaceStore:
             """)
             # Older databases predate plan-bound approvals; migrate in place.
             approval_columns = {
-                row["name"]
-                for row in db.execute("PRAGMA table_info(approvals)").fetchall()
+                row["name"] for row in db.execute("PRAGMA table_info(approvals)").fetchall()
             }
             if "plan_hash" not in approval_columns:
                 db.execute("ALTER TABLE approvals ADD COLUMN plan_hash TEXT")
             action_columns = {
-                row["name"]
-                for row in db.execute("PRAGMA table_info(action_approvals)").fetchall()
+                row["name"] for row in db.execute("PRAGMA table_info(action_approvals)").fetchall()
             }
             for column in (
                 "expires_at",
@@ -219,20 +218,22 @@ class WorkspaceStore:
                 if column not in action_columns:
                     db.execute(f"ALTER TABLE action_approvals ADD COLUMN {column} TEXT")
             goal_columns = {
-                row["name"]
-                for row in db.execute("PRAGMA table_info(personal_goals)").fetchall()
+                row["name"] for row in db.execute("PRAGMA table_info(personal_goals)").fetchall()
             }
             if "execution_generation" not in goal_columns:
                 db.execute(
                     "ALTER TABLE personal_goals ADD COLUMN execution_generation INTEGER NOT NULL DEFAULT 0"
                 )
-            task_columns = {row["name"] for row in db.execute("PRAGMA table_info(tasks)").fetchall()}
+            task_columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(tasks)").fetchall()
+            }
             if "idempotency_key" not in task_columns:
                 db.execute("ALTER TABLE tasks ADD COLUMN idempotency_key TEXT")
-            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS tasks_idempotency ON tasks(session_id, idempotency_key) WHERE idempotency_key IS NOT NULL")
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS tasks_idempotency ON tasks(session_id, idempotency_key) WHERE idempotency_key IS NOT NULL"
+            )
             analysis_columns = {
-                row["name"]
-                for row in db.execute("PRAGMA table_info(project_analyses)").fetchall()
+                row["name"] for row in db.execute("PRAGMA table_info(project_analyses)").fetchall()
             }
             for column in ("project_id TEXT", "recipe_version TEXT", "workspace_path TEXT"):
                 name = column.split()[0]
@@ -286,7 +287,8 @@ class WorkspaceStore:
                 return None
             result = dict(row)
             result["task_count"] = db.execute(
-                "SELECT COUNT(*) FROM tasks WHERE session_id=?", (session_id,),
+                "SELECT COUNT(*) FROM tasks WHERE session_id=?",
+                (session_id,),
             ).fetchone()[0]
             return result
 
@@ -313,23 +315,43 @@ class WorkspaceStore:
 
     def archive_session(self, session_id: str) -> bool:
         with self._connect() as db:
-            return bool(db.execute(
-                "UPDATE sessions SET archived=1, updated_at=? WHERE id=?", (utc_now(), session_id),
-            ).rowcount)
+            return bool(
+                db.execute(
+                    "UPDATE sessions SET archived=1, updated_at=? WHERE id=?",
+                    (utc_now(), session_id),
+                ).rowcount
+            )
 
     def create_task(
-        self, session_id: str, task: str, payload: dict[str, Any], *,
-        task_id: str | None = None, parent_task_id: str | None = None,
-        approval_id: str | None = None, idempotency_key: str | None = None,
+        self,
+        session_id: str,
+        task: str,
+        payload: dict[str, Any],
+        *,
+        task_id: str | None = None,
+        parent_task_id: str | None = None,
+        approval_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         task_id, now = task_id or new_id("task"), utc_now()
         with self._connect() as db:
             try:
-                db.execute("""
+                db.execute(
+                    """
                     INSERT INTO tasks(id, session_id, parent_task_id, approval_id, task,
                         payload_json, status, created_at, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)
-                """, (task_id, session_id, parent_task_id, approval_id, task,
-                      json.dumps(payload, ensure_ascii=False), now, idempotency_key))
+                """,
+                    (
+                        task_id,
+                        session_id,
+                        parent_task_id,
+                        approval_id,
+                        task,
+                        json.dumps(payload, ensure_ascii=False),
+                        now,
+                        idempotency_key,
+                    ),
+                )
             except sqlite3.IntegrityError:
                 row = db.execute(
                     "SELECT id FROM tasks WHERE session_id=? AND idempotency_key=?",
@@ -342,10 +364,13 @@ class WorkspaceStore:
             db.execute("UPDATE sessions SET updated_at=? WHERE id=?", (now, session_id))
         return self.get_task(task_id)
 
-    def find_task_by_idempotency(self, session_id: str, idempotency_key: str) -> dict[str, Any] | None:
+    def find_task_by_idempotency(
+        self, session_id: str, idempotency_key: str
+    ) -> dict[str, Any] | None:
         with self._connect() as db:
             row = db.execute(
-                "SELECT id FROM tasks WHERE session_id=? AND idempotency_key=?", (session_id, idempotency_key),
+                "SELECT id FROM tasks WHERE session_id=? AND idempotency_key=?",
+                (session_id, idempotency_key),
             ).fetchone()
         return self.get_task(row["id"]) if row else None
 
@@ -362,12 +387,21 @@ class WorkspaceStore:
     def list_tasks(self, session_id: str) -> list[dict[str, Any]]:
         with self._connect() as db:
             rows = db.execute(
-                "SELECT * FROM tasks WHERE session_id=? ORDER BY created_at", (session_id,),
+                "SELECT * FROM tasks WHERE session_id=? ORDER BY created_at",
+                (session_id,),
             ).fetchall()
             return [self._task(row) for row in rows]
 
     def update_task(self, task_id: str, **fields: Any) -> dict[str, Any]:
-        allowed = {"status", "success", "error", "started_at", "completed_at", "duration_ms", "approval_id"}
+        allowed = {
+            "status",
+            "success",
+            "error",
+            "started_at",
+            "completed_at",
+            "duration_ms",
+            "approval_id",
+        }
         values = []
         for key, value in fields.items():
             if key == "result":
@@ -380,10 +414,16 @@ class WorkspaceStore:
         assignments = ", ".join(f"{values[i]}=?" for i in range(0, len(values), 2))
         parameters = [values[i] for i in range(1, len(values), 2)]
         with self._connect() as db:
-            db.execute(f"UPDATE tasks SET {assignments} WHERE id=?", (*parameters, task_id))  # nosec B608
+            db.execute(
+                # Column names are allowlisted above. Values use placeholders.
+                f"UPDATE tasks SET {assignments} WHERE id=?",  # nosec B608
+                (*parameters, task_id),
+            )
         return self.get_task(task_id)
 
-    def add_message(self, session_id: str, role: str, content: str, task_id: str | None = None) -> dict:
+    def add_message(
+        self, session_id: str, role: str, content: str, task_id: str | None = None
+    ) -> dict:
         message_id, now = new_id("message"), utc_now()
         with self._connect() as db:
             db.execute(
@@ -391,12 +431,20 @@ class WorkspaceStore:
                 (message_id, session_id, role, content, task_id, now),
             )
             db.execute("UPDATE sessions SET updated_at=? WHERE id=?", (now, session_id))
-        return {"id": message_id, "session_id": session_id, "role": role,
-                "content": content, "task_id": task_id, "created_at": now}
+        return {
+            "id": message_id,
+            "session_id": session_id,
+            "role": role,
+            "content": content,
+            "task_id": task_id,
+            "created_at": now,
+        }
 
     def list_messages(self, session_id: str) -> list[dict[str, Any]]:
         with self._connect() as db:
-            rows = db.execute("SELECT * FROM messages WHERE session_id=? ORDER BY created_at", (session_id,)).fetchall()
+            rows = db.execute(
+                "SELECT * FROM messages WHERE session_id=? ORDER BY created_at", (session_id,)
+            ).fetchall()
             return [dict(row) for row in rows]
 
     def add_event(self, session_id: str, task_id: str, event: str, data: dict[str, Any]) -> int:
@@ -413,8 +461,16 @@ class WorkspaceStore:
                 "SELECT * FROM task_events WHERE session_id=? AND id>? ORDER BY id LIMIT 300",
                 (session_id, after),
             ).fetchall()
-            return [{"id": row["id"], "task_id": row["task_id"], "event": row["event"],
-                     "data": json.loads(row["data_json"]), "created_at": row["created_at"]} for row in rows]
+            return [
+                {
+                    "id": row["id"],
+                    "task_id": row["task_id"],
+                    "event": row["event"],
+                    "data": json.loads(row["data_json"]),
+                    "created_at": row["created_at"],
+                }
+                for row in rows
+            ]
 
     def create_approval(self, task: dict[str, Any], risk_level: int) -> dict[str, Any]:
         approval_id, now = new_id("approval"), utc_now()
@@ -422,12 +478,22 @@ class WorkspaceStore:
         plan = result.get("plan") if isinstance(result, dict) else None
         plan_hash = compute_plan_hash(plan) if isinstance(plan, dict) else None
         with self._connect() as db:
-            db.execute("""
+            db.execute(
+                """
                 INSERT INTO approvals(id, task_id, action, risk_level, details_json,
                     plan_hash, status, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
-            """, (approval_id, task["id"], task["task"], risk_level,
-                  json.dumps(task["payload"], ensure_ascii=False), plan_hash, now))
+            """,
+                (
+                    approval_id,
+                    task["id"],
+                    task["task"],
+                    risk_level,
+                    json.dumps(task["payload"], ensure_ascii=False),
+                    plan_hash,
+                    now,
+                ),
+            )
             db.execute("UPDATE tasks SET approval_id=? WHERE id=?", (approval_id, task["id"]))
         return self.get_approval(approval_id)
 
@@ -446,21 +512,27 @@ class WorkspaceStore:
         with self._connect() as db:
             return [self._approval(row) for row in db.execute(query, parameters).fetchall()]
 
-    def decide_approval(self, approval_id: str, status: str, execution_task_id: str | None = None) -> bool:
+    def decide_approval(
+        self, approval_id: str, status: str, execution_task_id: str | None = None
+    ) -> bool:
         with self._connect() as db:
-            return bool(db.execute(
-                "UPDATE approvals SET status=?, decided_at=?, execution_task_id=? WHERE id=? AND status='pending'",
-                (status, utc_now(), execution_task_id, approval_id),
-            ).rowcount)
+            return bool(
+                db.execute(
+                    "UPDATE approvals SET status=?, decided_at=?, execution_task_id=? WHERE id=? AND status='pending'",
+                    (status, utc_now(), execution_task_id, approval_id),
+                ).rowcount
+            )
 
     def link_approval_execution(self, approval_id: str, execution_task_id: str) -> bool:
         """Record the actual retry after the one-time approval has been claimed."""
         with self._connect() as db:
-            return bool(db.execute(
-                "UPDATE approvals SET execution_task_id=? WHERE id=? AND status='approved' "
-                "AND execution_task_id IS NULL",
-                (execution_task_id, approval_id),
-            ).rowcount)
+            return bool(
+                db.execute(
+                    "UPDATE approvals SET execution_task_id=? WHERE id=? AND status='approved' "
+                    "AND execution_task_id IS NULL",
+                    (execution_task_id, approval_id),
+                ).rowcount
+            )
 
     # ------------------------------------------------------------------
     # Action approvals: bound to the exact action key and parameter
@@ -534,11 +606,20 @@ class WorkspaceStore:
                 ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    approval_id, action_key, fingerprint, int(risk_level),
+                    approval_id,
+                    action_key,
+                    fingerprint,
+                    int(risk_level),
                     json.dumps(details or {}, ensure_ascii=False, default=str),
-                    requested_by, now, expires_at, principal_id, tenant_id,
-                    workspace_id, manifest_version,
-                    json.dumps(list(required_capabilities)), credential_binding,
+                    requested_by,
+                    now,
+                    expires_at,
+                    principal_id,
+                    tenant_id,
+                    workspace_id,
+                    manifest_version,
+                    json.dumps(list(required_capabilities)),
+                    credential_binding,
                 ),
             )
             self._approval_event(
@@ -553,16 +634,12 @@ class WorkspaceStore:
                     "tenant_id": tenant_id,
                 },
             )
-            row = db.execute(
-                "SELECT * FROM action_approvals WHERE id=?", (approval_id,)
-            ).fetchone()
+            row = db.execute("SELECT * FROM action_approvals WHERE id=?", (approval_id,)).fetchone()
         return self._action_approval(row)
 
     def get_action_approval(self, approval_id: str) -> dict[str, Any] | None:
         with self._connect() as db:
-            row = db.execute(
-                "SELECT * FROM action_approvals WHERE id=?", (approval_id,)
-            ).fetchone()
+            row = db.execute("SELECT * FROM action_approvals WHERE id=?", (approval_id,)).fetchone()
         return self._action_approval(row) if row else None
 
     def list_action_approvals(self, status: str | None = None) -> list[dict[str, Any]]:
@@ -621,7 +698,12 @@ class WorkspaceStore:
                 "AND (expires_at IS NULL OR expires_at > ?) "
                 "AND (principal_id IS NULL OR principal_id=?)",
                 (
-                    now, invocation_id, approval_id, fingerprint, now, principal_id,
+                    now,
+                    invocation_id,
+                    approval_id,
+                    fingerprint,
+                    now,
+                    principal_id,
                 ),
             ).rowcount
             if updated:
@@ -726,9 +808,13 @@ class WorkspaceStore:
         now = utc_now()
         payload = {
             "display_name": display_name or existing.get("display_name") or owner_id,
-            "preferences": preferences if preferences is not None else existing.get("preferences", {}),
+            "preferences": (
+                preferences if preferences is not None else existing.get("preferences", {})
+            ),
             "projects": projects if projects is not None else existing.get("projects", []),
-            "allowed_tools": allowed_tools if allowed_tools is not None else existing.get("allowed_tools", []),
+            "allowed_tools": (
+                allowed_tools if allowed_tools is not None else existing.get("allowed_tools", [])
+            ),
         }
         with self._connect() as db:
             db.execute(
@@ -744,10 +830,13 @@ class WorkspaceStore:
                     updated_at=excluded.updated_at
                 """,
                 (
-                    owner_id, payload["display_name"],
+                    owner_id,
+                    payload["display_name"],
                     json.dumps(payload["preferences"], sort_keys=True),
-                    json.dumps(payload["projects"]), json.dumps(payload["allowed_tools"]),
-                    existing.get("created_at", now), now,
+                    json.dumps(payload["projects"]),
+                    json.dumps(payload["allowed_tools"]),
+                    existing.get("created_at", now),
+                    now,
                 ),
             )
         return self.get_owner_profile(owner_id)
@@ -762,10 +851,7 @@ class WorkspaceStore:
     def _tokenize(value: str) -> set[str]:
         import re
 
-        return {
-            token.lower()
-            for token in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{3,}", value or "")
-        }
+        return {token.lower() for token in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{3,}", value or "")}
 
     def create_personal_memory(self, record: dict[str, Any]) -> dict[str, Any]:
         now = utc_now()
@@ -801,13 +887,24 @@ class WorkspaceStore:
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
-                    item["memory_id"], item["owner_id"], item["tenant_id"],
-                    item["workspace_id"], item["memory_type"], item["content"],
-                    item["provenance"], item["source_identity"],
+                    item["memory_id"],
+                    item["owner_id"],
+                    item["tenant_id"],
+                    item["workspace_id"],
+                    item["memory_type"],
+                    item["content"],
+                    item["provenance"],
+                    item["source_identity"],
                     json.dumps(item["source_context"], ensure_ascii=False),
-                    now, now, item["confidence"], item["verification_status"],
-                    item["visibility"], item["retention_policy"], item["revision"],
-                    None, None,
+                    now,
+                    now,
+                    item["confidence"],
+                    item["verification_status"],
+                    item["visibility"],
+                    item["retention_policy"],
+                    item["revision"],
+                    None,
+                    None,
                 ),
             )
         return item
@@ -849,7 +946,8 @@ class WorkspaceStore:
         with self._connect() as db:
             rows = db.execute(
                 # Only fixed predicates are joined. All values are bound.
-                "SELECT * FROM personal_memories WHERE " + " AND ".join(clauses)  # nosec B608
+                "SELECT * FROM personal_memories WHERE "
+                + " AND ".join(clauses)  # nosec B608
                 + " ORDER BY updated_at DESC LIMIT ?",
                 values,
             ).fetchall()
@@ -897,8 +995,14 @@ class WorkspaceStore:
         if current is None:
             return None
         allowed = {
-            "content", "confidence", "verification_status", "visibility",
-            "retention_policy", "memory_type", "provenance", "source_context",
+            "content",
+            "confidence",
+            "verification_status",
+            "visibility",
+            "retention_policy",
+            "memory_type",
+            "provenance",
+            "source_context",
         }
         updates = {key: value for key, value in patch.items() if key in allowed}
         if not updates:
@@ -933,13 +1037,24 @@ class WorkspaceStore:
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
-                item["memory_id"], item["owner_id"], item["tenant_id"],
-                item["workspace_id"], item["memory_type"], item["content"],
-                item["provenance"], item["source_identity"],
+                item["memory_id"],
+                item["owner_id"],
+                item["tenant_id"],
+                item["workspace_id"],
+                item["memory_type"],
+                item["content"],
+                item["provenance"],
+                item["source_identity"],
                 json.dumps(item["source_context"], ensure_ascii=False),
-                item["created_at"], item["updated_at"], item["confidence"],
-                item["verification_status"], item["visibility"],
-                item["retention_policy"], item["revision"], None, None,
+                item["created_at"],
+                item["updated_at"],
+                item["confidence"],
+                item["verification_status"],
+                item["visibility"],
+                item["retention_policy"],
+                item["revision"],
+                None,
+                None,
             ),
         )
 
@@ -967,8 +1082,13 @@ class WorkspaceStore:
     def _goal(row: sqlite3.Row) -> dict[str, Any]:
         item = dict(row)
         for key in (
-            "acceptance_criteria", "constraints", "milestones",
-            "dependency_graph", "required_approvals", "artifacts", "evidence",
+            "acceptance_criteria",
+            "constraints",
+            "milestones",
+            "dependency_graph",
+            "required_approvals",
+            "artifacts",
+            "evidence",
         ):
             item[key] = json.loads(item.pop(f"{key}_json") or "[]")
         return item
@@ -976,20 +1096,25 @@ class WorkspaceStore:
     def create_personal_goal(self, goal: dict[str, Any]) -> dict[str, Any]:
         now = utc_now()
         record = {
-            "goal_id": goal["goal_id"], "owner_id": goal["owner_id"],
+            "goal_id": goal["goal_id"],
+            "owner_id": goal["owner_id"],
             "description": goal["description"],
             "desired_outcome": goal.get("desired_outcome", ""),
             "acceptance_criteria": goal.get("acceptance_criteria", []),
             "constraints": goal.get("constraints", []),
-            "deadline": goal.get("deadline"), "priority": goal.get("priority", "medium"),
+            "deadline": goal.get("deadline"),
+            "priority": goal.get("priority", "medium"),
             "status": goal.get("status", "planned"),
             "milestones": goal.get("milestones", []),
             "dependency_graph": goal.get("dependency_graph", {}),
             "budget_usd": float(goal.get("budget_usd", 0)),
             "progress": 0.0,
             "required_approvals": goal.get("required_approvals", []),
-            "artifacts": [], "evidence": [],
-            "created_at": now, "updated_at": now, "completed_at": None,
+            "artifacts": [],
+            "evidence": [],
+            "created_at": now,
+            "updated_at": now,
+            "completed_at": None,
             "execution_generation": 0,
         }
         with self._connect() as db:
@@ -1003,21 +1128,37 @@ class WorkspaceStore:
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
-                    record["goal_id"], record["owner_id"], record["description"],
-                    record["desired_outcome"], json.dumps(record["acceptance_criteria"]),
-                    json.dumps(record["constraints"]), record["deadline"], record["priority"],
-                    record["status"], json.dumps(record["milestones"]),
+                    record["goal_id"],
+                    record["owner_id"],
+                    record["description"],
+                    record["desired_outcome"],
+                    json.dumps(record["acceptance_criteria"]),
+                    json.dumps(record["constraints"]),
+                    record["deadline"],
+                    record["priority"],
+                    record["status"],
+                    json.dumps(record["milestones"]),
                     json.dumps(record["dependency_graph"], sort_keys=True),
-                    record["budget_usd"], record["progress"],
-                    json.dumps(record["required_approvals"]), json.dumps(record["artifacts"]),
-                    json.dumps(record["evidence"]), record["execution_generation"],
-                    now, now, None,
+                    record["budget_usd"],
+                    record["progress"],
+                    json.dumps(record["required_approvals"]),
+                    json.dumps(record["artifacts"]),
+                    json.dumps(record["evidence"]),
+                    record["execution_generation"],
+                    now,
+                    now,
+                    None,
                 ),
             )
             db.execute(
                 "INSERT INTO personal_goal_events(goal_id,event,detail_json,created_at) "
                 "VALUES (?,?,?,?)",
-                (record["goal_id"], "goal_created", json.dumps({"owner_id": record["owner_id"]}), now),
+                (
+                    record["goal_id"],
+                    "goal_created",
+                    json.dumps({"owner_id": record["owner_id"]}),
+                    now,
+                ),
             )
         return record
 
@@ -1049,8 +1190,14 @@ class WorkspaceStore:
         if current is None:
             return None
         allowed = {
-            "status", "progress", "budget_usd", "milestones", "evidence",
-            "artifacts", "desired_outcome", "acceptance_criteria",
+            "status",
+            "progress",
+            "budget_usd",
+            "milestones",
+            "evidence",
+            "artifacts",
+            "desired_outcome",
+            "acceptance_criteria",
             "execution_generation",
         }
         updates = {key: value for key, value in patch.items() if key in allowed}
@@ -1058,9 +1205,7 @@ class WorkspaceStore:
         assignments = []
         values: list[Any] = []
         for key, value in updates.items():
-            assignments.append(
-                f"{key}_json=?" if key in json_fields else f"{key}=?"
-            )
+            assignments.append(f"{key}_json=?" if key in json_fields else f"{key}=?")
             values.append(json.dumps(value) if key in json_fields else value)
         now = utc_now()
         assignments.extend(["updated_at=?"])
@@ -1145,14 +1290,25 @@ class WorkspaceStore:
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
-                    item["analysis_id"], item["owner_id"], item["tenant_id"],
-                    item["workspace_id"], item["target_dir"], item["snapshot_digest"],
-                    item["project_id"], item["recipe_version"], item["workspace_path"],
+                    item["analysis_id"],
+                    item["owner_id"],
+                    item["tenant_id"],
+                    item["workspace_id"],
+                    item["target_dir"],
+                    item["snapshot_digest"],
+                    item["project_id"],
+                    item["recipe_version"],
+                    item["workspace_path"],
                     json.dumps(item["snapshot"], sort_keys=True, ensure_ascii=False),
-                    item["status"], item["memory_id"], item["goal_id"],
-                    item["memory_invocation_id"], item["goal_invocation_id"],
+                    item["status"],
+                    item["memory_id"],
+                    item["goal_id"],
+                    item["memory_invocation_id"],
+                    item["goal_invocation_id"],
                     json.dumps(item["result"], sort_keys=True, ensure_ascii=False),
-                    item["error"], now, now,
+                    item["error"],
+                    now,
+                    now,
                 ),
             )
             inserted = db.total_changes > 0
@@ -1160,10 +1316,14 @@ class WorkspaceStore:
                 db.execute(
                     "INSERT INTO project_analysis_events(analysis_id,event,detail_json,created_at) "
                     "VALUES (?,?,?,?)",
-                    (item["analysis_id"], "analysis_created",
-                     json.dumps({"digest": item["snapshot_digest"]}), now),
+                    (
+                        item["analysis_id"],
+                        "analysis_created",
+                        json.dumps({"digest": item["snapshot_digest"]}),
+                        now,
+                    ),
                 )
-        return (item if inserted else self.get_project_analysis(record["analysis_id"]))
+        return item if inserted else self.get_project_analysis(record["analysis_id"])
 
     def get_project_analysis(self, analysis_id: str) -> dict[str, Any] | None:
         with self._connect() as db:
@@ -1182,9 +1342,7 @@ class WorkspaceStore:
             ).fetchone()
         return self._analysis(row) if row else None
 
-    def latest_project_analysis(
-        self, owner_id: str, target_dir: str
-    ) -> dict[str, Any] | None:
+    def latest_project_analysis(self, owner_id: str, target_dir: str) -> dict[str, Any] | None:
         with self._connect() as db:
             row = db.execute(
                 "SELECT * FROM project_analyses WHERE owner_id=? AND target_dir=? "
@@ -1214,8 +1372,14 @@ class WorkspaceStore:
         self, analysis_id: str, patch: dict[str, Any], event: str
     ) -> dict[str, Any] | None:
         allowed = {
-            "snapshot", "status", "memory_id", "goal_id",
-            "memory_invocation_id", "goal_invocation_id", "result", "error",
+            "snapshot",
+            "status",
+            "memory_id",
+            "goal_id",
+            "memory_invocation_id",
+            "goal_invocation_id",
+            "result",
+            "error",
         }
         updates = {key: value for key, value in patch.items() if key in allowed}
         json_fields = {"snapshot", "result"}
@@ -1225,7 +1389,8 @@ class WorkspaceStore:
             assignments.append(f"{key}_json=?" if key in json_fields else f"{key}=?")
             values.append(
                 json.dumps(value, sort_keys=True, ensure_ascii=False)
-                if key in json_fields else value
+                if key in json_fields
+                else value
             )
         now = utc_now()
         assignments.append("updated_at=?")
@@ -1252,8 +1417,11 @@ class WorkspaceStore:
                 (analysis_id,),
             ).fetchall()
         return [
-            {"event": row["event"], "detail": json.loads(row["detail_json"]),
-             "created_at": row["created_at"]}
+            {
+                "event": row["event"],
+                "detail": json.loads(row["detail_json"]),
+                "created_at": row["created_at"],
+            }
             for row in rows
         ]
 
@@ -1263,19 +1431,29 @@ class WorkspaceStore:
     def create_personal_dataset(self, record: dict[str, Any]) -> dict[str, Any]:
         now = utc_now()
         item = {
-            "dataset_id": record["dataset_id"], "owner_id": record["owner_id"],
-            "tenant_id": record["tenant_id"], "version": record.get("version", "1"),
-            "manifest": record["manifest"], "created_at": now,
-            "updated_at": now, "deleted_at": None,
+            "dataset_id": record["dataset_id"],
+            "owner_id": record["owner_id"],
+            "tenant_id": record["tenant_id"],
+            "version": record.get("version", "1"),
+            "manifest": record["manifest"],
+            "created_at": now,
+            "updated_at": now,
+            "deleted_at": None,
         }
         with self._connect() as db:
             try:
                 db.execute(
                     "INSERT INTO personal_datasets(dataset_id,owner_id,tenant_id,version,"
                     "manifest_json,created_at,updated_at,deleted_at) VALUES (?,?,?,?,?,?,?,NULL)",
-                    (item["dataset_id"], item["owner_id"], item["tenant_id"],
-                     item["version"], json.dumps(item["manifest"], ensure_ascii=False),
-                     now, now),
+                    (
+                        item["dataset_id"],
+                        item["owner_id"],
+                        item["tenant_id"],
+                        item["version"],
+                        json.dumps(item["manifest"], ensure_ascii=False),
+                        now,
+                        now,
+                    ),
                 )
             except sqlite3.IntegrityError as exc:
                 raise ValueError("dataset id already exists") from exc
@@ -1285,7 +1463,8 @@ class WorkspaceStore:
         with self._connect() as db:
             row = db.execute(
                 "SELECT * FROM personal_datasets WHERE dataset_id=? AND owner_id=? "
-                "AND deleted_at IS NULL", (dataset_id, owner_id),
+                "AND deleted_at IS NULL",
+                (dataset_id, owner_id),
             ).fetchone()
         if row is None:
             return None
@@ -1297,7 +1476,8 @@ class WorkspaceStore:
         with self._connect() as db:
             rows = db.execute(
                 "SELECT * FROM personal_datasets WHERE owner_id=? AND deleted_at IS NULL "
-                "ORDER BY created_at DESC", (owner_id,),
+                "ORDER BY created_at DESC",
+                (owner_id,),
             ).fetchall()
         out = []
         for row in rows:
@@ -1316,25 +1496,38 @@ class WorkspaceStore:
             db.execute(
                 "UPDATE personal_datasets SET manifest_json=?, version=?, updated_at=? "
                 "WHERE dataset_id=? AND owner_id=?",
-                (json.dumps(manifest, ensure_ascii=False), str(int(current["version"]) + 1),
-                 utc_now(), dataset_id, owner_id),
+                (
+                    json.dumps(manifest, ensure_ascii=False),
+                    str(int(current["version"]) + 1),
+                    utc_now(),
+                    dataset_id,
+                    owner_id,
+                ),
             )
         return self.get_personal_dataset(dataset_id, owner_id)
 
     def delete_personal_dataset(self, dataset_id: str, owner_id: str) -> bool:
         with self._connect() as db:
-            return bool(db.execute(
-                "UPDATE personal_datasets SET deleted_at=? WHERE dataset_id=? AND owner_id=? "
-                "AND deleted_at IS NULL", (utc_now(), dataset_id, owner_id),
-            ).rowcount)
+            return bool(
+                db.execute(
+                    "UPDATE personal_datasets SET deleted_at=? WHERE dataset_id=? AND owner_id=? "
+                    "AND deleted_at IS NULL",
+                    (utc_now(), dataset_id, owner_id),
+                ).rowcount
+            )
 
     def create_learning_goal(self, record: dict[str, Any]) -> dict[str, Any]:
         now = utc_now()
         item = {
-            "goal_id": record["goal_id"], "owner_id": record["owner_id"],
-            "tenant_id": record["tenant_id"], "contract": record["contract"],
-            "status": record.get("status", "planned"), "progress": 0.0,
-            "evidence": [], "created_at": now, "updated_at": now,
+            "goal_id": record["goal_id"],
+            "owner_id": record["owner_id"],
+            "tenant_id": record["tenant_id"],
+            "contract": record["contract"],
+            "status": record.get("status", "planned"),
+            "progress": 0.0,
+            "evidence": [],
+            "created_at": now,
+            "updated_at": now,
         }
         with self._connect() as db:
             try:
@@ -1342,9 +1535,17 @@ class WorkspaceStore:
                     "INSERT INTO learning_goals(goal_id,owner_id,tenant_id,contract_json,"
                     "status,progress,evidence_json,created_at,updated_at) "
                     "VALUES (?,?,?,?,?,?,?,?,?)",
-                    (item["goal_id"], item["owner_id"], item["tenant_id"],
-                     json.dumps(item["contract"], ensure_ascii=False), item["status"],
-                     0.0, "[]", now, now),
+                    (
+                        item["goal_id"],
+                        item["owner_id"],
+                        item["tenant_id"],
+                        json.dumps(item["contract"], ensure_ascii=False),
+                        item["status"],
+                        0.0,
+                        "[]",
+                        now,
+                        now,
+                    ),
                 )
             except sqlite3.IntegrityError as exc:
                 raise ValueError("learning goal already exists") from exc
@@ -1378,8 +1579,12 @@ class WorkspaceStore:
         return out
 
     def update_learning_goal(
-        self, goal_id: str, owner_id: str, status: str,
-        progress: float, evidence_item: dict[str, Any] | None = None,
+        self,
+        goal_id: str,
+        owner_id: str,
+        status: str,
+        progress: float,
+        evidence_item: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         current = self.get_learning_goal(goal_id, owner_id)
         if current is None:
@@ -1391,28 +1596,48 @@ class WorkspaceStore:
             db.execute(
                 "UPDATE learning_goals SET status=?, progress=?, evidence_json=?, "
                 "updated_at=? WHERE goal_id=? AND owner_id=?",
-                (status, float(progress), json.dumps(evidence, ensure_ascii=False),
-                 utc_now(), goal_id, owner_id),
+                (
+                    status,
+                    float(progress),
+                    json.dumps(evidence, ensure_ascii=False),
+                    utc_now(),
+                    goal_id,
+                    owner_id,
+                ),
             )
         return self.get_learning_goal(goal_id, owner_id)
 
     def create_personal_adapter(self, record: dict[str, Any]) -> dict[str, Any]:
         now = utc_now()
         item = {
-            "adapter_id": record["adapter_id"], "owner_id": record["owner_id"],
-            "tenant_id": record["tenant_id"], "base_hash": record["base_hash"],
-            "dataset_hash": record["dataset_hash"], "status": record.get("status", "candidate"),
-            "active": 0, "artifact": record["artifact"],
-            "created_at": now, "updated_at": now,
+            "adapter_id": record["adapter_id"],
+            "owner_id": record["owner_id"],
+            "tenant_id": record["tenant_id"],
+            "base_hash": record["base_hash"],
+            "dataset_hash": record["dataset_hash"],
+            "status": record.get("status", "candidate"),
+            "active": 0,
+            "artifact": record["artifact"],
+            "created_at": now,
+            "updated_at": now,
         }
         with self._connect() as db:
             db.execute(
                 "INSERT INTO personal_adapters(adapter_id,owner_id,tenant_id,base_hash,"
                 "dataset_hash,status,active,artifact_json,created_at,updated_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (item["adapter_id"], item["owner_id"], item["tenant_id"], item["base_hash"],
-                 item["dataset_hash"], item["status"], 0,
-                 json.dumps(item["artifact"], ensure_ascii=False), now, now),
+                (
+                    item["adapter_id"],
+                    item["owner_id"],
+                    item["tenant_id"],
+                    item["base_hash"],
+                    item["dataset_hash"],
+                    item["status"],
+                    0,
+                    json.dumps(item["artifact"], ensure_ascii=False),
+                    now,
+                    now,
+                ),
             )
         return item
 
@@ -1449,7 +1674,8 @@ class WorkspaceStore:
             db.execute("UPDATE personal_adapters SET active=0 WHERE owner_id=?", (owner_id,))
             db.execute(
                 "UPDATE personal_adapters SET active=1, status='personal_active', updated_at=? "
-                "WHERE adapter_id=? AND owner_id=?", (utc_now(), adapter_id, owner_id),
+                "WHERE adapter_id=? AND owner_id=?",
+                (utc_now(), adapter_id, owner_id),
             )
         return self.get_personal_adapter(adapter_id, owner_id)
 
@@ -1468,49 +1694,63 @@ class WorkspaceStore:
     def create_coding_task(self, record: dict[str, Any]) -> dict[str, Any]:
         now = utc_now()
         item = {
-            "task_id": record["task_id"], "owner_id": record["owner_id"],
-            "tenant_id": record["tenant_id"], "project_id": record["project_id"],
-            "analysis_id": record["analysis_id"], "issue_id": record.get("issue_id"),
+            "task_id": record["task_id"],
+            "owner_id": record["owner_id"],
+            "tenant_id": record["tenant_id"],
+            "project_id": record["project_id"],
+            "analysis_id": record["analysis_id"],
+            "issue_id": record.get("issue_id"),
             "stage": record.get("stage", "planned"),
-            "artifact": record.get("artifact") or {}, "error": record.get("error"),
-            "created_at": now, "updated_at": now,
+            "artifact": record.get("artifact") or {},
+            "error": record.get("error"),
+            "created_at": now,
+            "updated_at": now,
         }
         with self._connect() as db:
             db.execute(
                 "INSERT OR IGNORE INTO coding_tasks(task_id,owner_id,tenant_id,project_id,"
                 "analysis_id,issue_id,stage,artifact_json,error,created_at,updated_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (item["task_id"], item["owner_id"], item["tenant_id"], item["project_id"],
-                 item["analysis_id"], item["issue_id"], item["stage"],
-                 json.dumps(item["artifact"], sort_keys=True, ensure_ascii=False),
-                 item["error"], now, now),
+                (
+                    item["task_id"],
+                    item["owner_id"],
+                    item["tenant_id"],
+                    item["project_id"],
+                    item["analysis_id"],
+                    item["issue_id"],
+                    item["stage"],
+                    json.dumps(item["artifact"], sort_keys=True, ensure_ascii=False),
+                    item["error"],
+                    now,
+                    now,
+                ),
             )
             if db.total_changes > 0:
                 db.execute(
                     "INSERT INTO coding_task_events(task_id,event,detail_json,created_at) "
                     "VALUES (?,?,?,?)",
-                    (item["task_id"], "task_created",
-                     json.dumps({"stage": item["stage"]}), now),
+                    (item["task_id"], "task_created", json.dumps({"stage": item["stage"]}), now),
                 )
         return self.get_coding_task(item["task_id"]) or item
 
     def get_coding_task(self, task_id: str) -> dict[str, Any] | None:
         with self._connect() as db:
-            row = db.execute(
-                "SELECT * FROM coding_tasks WHERE task_id=?", (task_id,)
-            ).fetchone()
+            row = db.execute("SELECT * FROM coding_tasks WHERE task_id=?", (task_id,)).fetchone()
         if row is None:
             return None
         item = dict(row)
         item["artifact"] = json.loads(item.pop("artifact_json"))
         return item
 
-    def list_coding_tasks(self, owner_id: str, project_id: str | None = None) -> list[dict[str, Any]]:
+    def list_coding_tasks(
+        self, owner_id: str, project_id: str | None = None
+    ) -> list[dict[str, Any]]:
         with self._connect() as db:
             if project_id:
                 rows = db.execute(
                     "SELECT * FROM coding_tasks WHERE owner_id=? AND project_id=? "
-                    "ORDER BY created_at DESC", (owner_id, project_id),
+                    "ORDER BY created_at DESC",
+                    (owner_id, project_id),
                 ).fetchall()
             else:
                 rows = db.execute(
@@ -1545,7 +1785,8 @@ class WorkspaceStore:
         with self._connect() as db:
             db.execute(
                 # Column names are allowlisted above. Values use placeholders.
-                f"UPDATE coding_tasks SET {','.join(assignments)} WHERE task_id=?", values  # nosec B608
+                f"UPDATE coding_tasks SET {','.join(assignments)} WHERE task_id=?",  # nosec B608
+                values,
             )
             db.execute(
                 "INSERT INTO coding_task_events(task_id,event,detail_json,created_at) "
@@ -1558,11 +1799,15 @@ class WorkspaceStore:
         with self._connect() as db:
             rows = db.execute(
                 "SELECT event,detail_json,created_at FROM coding_task_events "
-                "WHERE task_id=? ORDER BY id", (task_id,),
+                "WHERE task_id=? ORDER BY id",
+                (task_id,),
             ).fetchall()
         return [
-            {"event": row["event"], "detail": json.loads(row["detail_json"]),
-             "created_at": row["created_at"]}
+            {
+                "event": row["event"],
+                "detail": json.loads(row["detail_json"]),
+                "created_at": row["created_at"],
+            }
             for row in rows
         ]
 
@@ -1576,5 +1821,9 @@ def default_workspace_store() -> WorkspaceStore:
         path = Path(configured)
     else:
         db_path = os.getenv("SYNAPSE_DB_PATH")
-        path = Path(db_path).with_name("workspace.sqlite3") if db_path else Path.home() / ".synapse" / "workspace.sqlite3"
+        path = (
+            Path(db_path).with_name("workspace.sqlite3")
+            if db_path
+            else Path.home() / ".synapse" / "workspace.sqlite3"
+        )
     return WorkspaceStore(path)

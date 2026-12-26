@@ -11,6 +11,7 @@ structure a mycelium uses.
 This module is intentionally dependency-free (SQLite only) so it works in the
 main process, in workers and in tests.
 """
+
 from __future__ import annotations
 
 PROTOCOL_VERSION: str = "1.0"
@@ -56,14 +57,32 @@ def _node_id(kind: str, label: str) -> str:
 
 _WORD_RE = re.compile(r"[\w-]+", re.UNICODE)
 _STOPWORDS = {
-    "the", "and", "for", "with", "from", "this", "that", "task", "step",
-    "для", "что", "как", "это", "или", "при", "над", "под", "все", "его",
+    "the",
+    "and",
+    "for",
+    "with",
+    "from",
+    "this",
+    "that",
+    "task",
+    "step",
+    "для",
+    "что",
+    "как",
+    "это",
+    "или",
+    "при",
+    "над",
+    "под",
+    "все",
+    "его",
 }
 
 
 def _tokens(label: str) -> set[str]:
     return {
-        word for word in _WORD_RE.findall(str(label or "").lower())
+        word
+        for word in _WORD_RE.findall(str(label or "").lower())
         if len(word) > 2 and word not in _STOPWORDS
     }
 
@@ -100,8 +119,7 @@ class GrowthNetwork:
             Path(self.db_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30.0)
         db.row_factory = sqlite3.Row
-        db.executescript(
-            """
+        db.executescript("""
             CREATE TABLE IF NOT EXISTS nodes (
                 node_id TEXT PRIMARY KEY,
                 kind TEXT NOT NULL,
@@ -133,8 +151,7 @@ class GrowthNetwork:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
-            """
-        )
+            """)
         db.commit()
         if self.db_path == ":memory:":
             self._db = db
@@ -192,10 +209,16 @@ class GrowthNetwork:
                    last_seen = ?
             """,
             (
-                node_id, kind, normalized,
-                int(success is True), int(success is False),
-                timestamp, timestamp,
-                int(success is True), int(success is False), timestamp,
+                node_id,
+                kind,
+                normalized,
+                int(success is True),
+                int(success is False),
+                timestamp,
+                timestamp,
+                int(success is True),
+                int(success is False),
+                timestamp,
             ),
         )
         return node_id
@@ -328,9 +351,9 @@ class GrowthNetwork:
         that participate in the same successful task are connected, so recalling
         one skill can suggest its partners even when the planner names neither.
         """
-        unique = list(dict.fromkeys(
-            str(item or "").strip() for item in skills if str(item or "").strip()
-        ))
+        unique = list(
+            dict.fromkeys(str(item or "").strip() for item in skills if str(item or "").strip())
+        )
         if len(unique) < 2:
             return {
                 "success": True,
@@ -340,19 +363,24 @@ class GrowthNetwork:
             }
         with self._lock, self._session() as db:
             node_ids = {
-                skill: self._upsert_node(db, "skill", skill, success=success)
-                for skill in unique
+                skill: self._upsert_node(db, "skill", skill, success=success) for skill in unique
             }
             coactivations = 0
             for index, source in enumerate(unique):
-                for target in unique[index + 1:]:
+                for target in unique[index + 1 :]:
                     self._upsert_edge(
-                        db, node_ids[source], node_ids[target],
-                        "co_activates", success=success,
+                        db,
+                        node_ids[source],
+                        node_ids[target],
+                        "co_activates",
+                        success=success,
                     )
                     self._upsert_edge(
-                        db, node_ids[target], node_ids[source],
-                        "co_activates", success=success,
+                        db,
+                        node_ids[target],
+                        node_ids[source],
+                        "co_activates",
+                        success=success,
                     )
                     coactivations += 1
             events = self._counter(db, "events") + 1
@@ -412,9 +440,11 @@ class GrowthNetwork:
             #    memory: success-dominated myelinated paths are re-activated
             #    before decay, so repeated use keeps them strong while unused
             #    paths still fade.
-            replayed = int(db.execute(
-                "SELECT COUNT(*) FROM edges WHERE myelinated=1 AND successes > failures"
-            ).fetchone()[0])
+            replayed = int(
+                db.execute(
+                    "SELECT COUNT(*) FROM edges WHERE myelinated=1 AND successes > failures"
+                ).fetchone()[0]
+            )
             db.execute(
                 "UPDATE edges SET weight = MIN(?, weight * ?) "
                 "WHERE myelinated=1 AND successes > failures",
@@ -428,11 +458,9 @@ class GrowthNetwork:
                 (_PRUNE_WEIGHT,),
             )
             # 4. Recompute node weights from incident edges.
-            db.execute(
-                """UPDATE nodes SET weight = COALESCE((
+            db.execute("""UPDATE nodes SET weight = COALESCE((
                        SELECT SUM(weight) FROM edges WHERE src=nodes.node_id OR dst=nodes.node_id
-                   ), 0.0)"""
-            )
+                   ), 0.0)""")
             # 5. Read the consolidated state.
             hubs = self._query_nodes(db, order="hub", limit=10)
             fast_paths = self._query_edges(db, myelinated_only=True, limit=10)
@@ -585,9 +613,7 @@ class GrowthNetwork:
                 db.execute("SELECT COUNT(*) FROM edges WHERE myelinated=1").fetchone()[0]
             )
             coactivations = int(
-                db.execute(
-                    "SELECT COUNT(*) FROM edges WHERE relation='co_activates'"
-                ).fetchone()[0]
+                db.execute("SELECT COUNT(*) FROM edges WHERE relation='co_activates'").fetchone()[0]
             )
             events = self._counter(db, "events")
             passes = self._counter(db, "consolidations")
@@ -648,11 +674,7 @@ class GrowthNetwork:
         with self._lock, self._session() as db:
             nodes = self._query_nodes(db, order="hub", limit=cap_nodes)
             node_ids = [node["id"] for node in nodes]
-            edges = (
-                self._query_edges(db, limit=cap_edges, node_ids=node_ids)
-                if node_ids
-                else []
-            )
+            edges = self._query_edges(db, limit=cap_edges, node_ids=node_ids) if node_ids else []
             nodes_total = int(db.execute("SELECT COUNT(*) FROM nodes").fetchone()[0])
             edges_total = int(db.execute("SELECT COUNT(*) FROM edges").fetchone()[0])
         return {
@@ -682,8 +704,7 @@ class GrowthNetwork:
         wanted = {str(item) for item in candidates} if candidates else None
         task_tokens = _tokens(task)
         with self._lock, self._session() as db:
-            rows = db.execute(
-                """SELECT s.label AS task_label, d.label AS skill_label,
+            rows = db.execute("""SELECT s.label AS task_label, d.label AS skill_label,
                           e.weight, e.successes, e.failures, e.myelinated
                    FROM edges e
                    JOIN nodes s ON s.node_id = e.src
@@ -691,10 +712,8 @@ class GrowthNetwork:
                    WHERE e.relation = 'activates'
                      AND s.kind = 'task'
                      AND d.kind = 'skill'
-                   ORDER BY e.weight DESC LIMIT 500"""
-            ).fetchall()
-            co_rows = db.execute(
-                """SELECT s.label AS source_skill, d.label AS target_skill,
+                   ORDER BY e.weight DESC LIMIT 500""").fetchall()
+            co_rows = db.execute("""SELECT s.label AS source_skill, d.label AS target_skill,
                           e.weight, e.successes, e.failures, e.myelinated
                    FROM edges e
                    JOIN nodes s ON s.node_id = e.src
@@ -702,8 +721,7 @@ class GrowthNetwork:
                    WHERE e.relation = 'co_activates'
                      AND s.kind = 'skill'
                      AND d.kind = 'skill'
-                   ORDER BY e.weight DESC LIMIT 500"""
-            ).fetchall()
+                   ORDER BY e.weight DESC LIMIT 500""").fetchall()
 
         best: dict[str, dict[str, Any]] = {}
         for row in rows:
@@ -787,8 +805,7 @@ class GrowthNetwork:
         """
         task_tokens = _tokens(task)
         with self._lock, self._session() as db:
-            rows = db.execute(
-                """SELECT t.label AS task_label,
+            rows = db.execute("""SELECT t.label AS task_label,
                           d.kind AS target_kind,
                           d.label AS target_label,
                           e.weight, e.successes, e.failures, e.myelinated
@@ -798,8 +815,7 @@ class GrowthNetwork:
                    WHERE e.relation = 'answered_by'
                      AND t.kind = 'task'
                      AND d.kind IN ('provider', 'model')
-                   ORDER BY e.weight DESC LIMIT 1000"""
-            ).fetchall()
+                   ORDER BY e.weight DESC LIMIT 1000""").fetchall()
 
         grouped: dict[str, dict[str, list[dict[str, Any]]]] = {}
         for row in rows:
@@ -839,22 +855,21 @@ class GrowthNetwork:
             weight = max(provider["weight"], model["weight"])
             myelinated = provider["myelinated"] or model["myelinated"]
             score = (
-                similarity
-                * (0.5 + reliability)
-                * (1.0 + weight)
-                * (1.15 if myelinated else 1.0)
+                similarity * (0.5 + reliability) * (1.0 + weight) * (1.15 if myelinated else 1.0)
             )
-            ranked.append({
-                "provider": provider["label"],
-                "model": model["label"],
-                "matched_task": label,
-                "similarity": round(similarity, 4),
-                "weight": round(weight, 4),
-                "successes": successes,
-                "failures": failures,
-                "myelinated": myelinated,
-                "score": round(score, 4),
-            })
+            ranked.append(
+                {
+                    "provider": provider["label"],
+                    "model": model["label"],
+                    "matched_task": label,
+                    "similarity": round(similarity, 4),
+                    "weight": round(weight, 4),
+                    "successes": successes,
+                    "failures": failures,
+                    "myelinated": myelinated,
+                    "score": round(score, 4),
+                }
+            )
         ranked.sort(key=lambda item: item["score"], reverse=True)
         return ranked[: max(1, min(limit, 50))]
 

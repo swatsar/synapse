@@ -48,7 +48,10 @@ class TrainingContract:
 
     def validate(self) -> bool:
         return bool(
-            self.execution_id and self.job_id and self.tenant_id and self.runtime_image
+            self.execution_id
+            and self.job_id
+            and self.tenant_id
+            and self.runtime_image
             and self.deadline_seconds > 0
             and str(self.output_dir)
         )
@@ -81,9 +84,7 @@ class DockerTrainingSandbox:
         binary = self.docker_binary()
         if not binary or not self.image:
             return False
-        require_pinned = (
-            os.getenv("SYNAPSE_TRAINING_REQUIRE_PINNED_IMAGE", "1") != "0"
-        )
+        require_pinned = os.getenv("SYNAPSE_TRAINING_REQUIRE_PINNED_IMAGE", "1") != "0"
         if require_pinned and "@sha256:" not in self.image:
             return False
         try:
@@ -142,7 +143,8 @@ class DockerTrainingSandbox:
             "--volume",
             f"{output}:/workspace/output:rw",
             "--env",
-            "SYNAPSE_CONTRACT=" + json.dumps(
+            "SYNAPSE_CONTRACT="
+            + json.dumps(
                 {key: value for key, value in contract.__dict__.items() if key != "cancel_event"},
                 sort_keys=True,
                 default=str,
@@ -170,9 +172,7 @@ class DockerTrainingSandbox:
         finally:
             cidfile.unlink(missing_ok=True)
 
-    async def _wait(
-        self, process, contract: TrainingContract
-    ) -> tuple[bytes, bytes, str]:
+    async def _wait(self, process, contract: TrainingContract) -> tuple[bytes, bytes, str]:
         """Return stdout/stderr and one of done|timeout|cancelled."""
         cancel_event = getattr(contract, "cancel_event", None)
         loop = asyncio.get_event_loop()
@@ -296,7 +296,9 @@ class DevProcessTrainingSandbox:
             process.kill()
             await process.communicate()
             return SandboxResult(
-                False, None, "timeout",
+                False,
+                None,
+                "timeout",
                 evidence={"backend": self.backend_id, "production_isolation": False},
                 error="training sandbox exceeded its deadline",
             )
@@ -307,11 +309,7 @@ class DevProcessTrainingSandbox:
             status="completed" if process.returncode == 0 else "failed",
             artifacts=artifacts,
             artifacts_verified=artifacts_verified(artifacts),
-            error=(
-                stderr[:2000].decode("utf-8", "replace")
-                if process.returncode != 0
-                else None
-            ),
+            error=(stderr[:2000].decode("utf-8", "replace") if process.returncode != 0 else None),
             evidence={
                 "backend": self.backend_id,
                 "production_isolation": False,
@@ -370,8 +368,13 @@ def get_training_sandbox() -> Any | None:
         enabled=os.getenv("SYNAPSE_TRAINING_DEV_PROCESS_SANDBOX") == "1"
     )
     if dev.available():
-        audit({"event": "training_dev_sandbox_used", "production_isolation": False,
-               "protocol_version": PROTOCOL_VERSION})
+        audit(
+            {
+                "event": "training_dev_sandbox_used",
+                "production_isolation": False,
+                "protocol_version": PROTOCOL_VERSION,
+            }
+        )
         return dev
     return None
 

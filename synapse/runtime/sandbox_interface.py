@@ -14,6 +14,7 @@ from typing import Any, Protocol
 
 class SandboxType(str, Enum):
     """Types of sandbox backends"""
+
     PROCESS = "process"
     CONTAINER = "container"
     WASM = "wasm"
@@ -23,6 +24,7 @@ class SandboxType(str, Enum):
 @dataclass
 class SandboxCapabilities:
     """Capabilities of a sandbox backend"""
+
     supports_sealed_memory: bool
     supports_network: bool
     supports_filesystem: bool
@@ -35,6 +37,7 @@ class SandboxCapabilities:
 @dataclass
 class ExecutionContract:
     """Contract for execution in sandbox"""
+
     contract_id: str
     tenant_id: str
     capability_set: list[str]
@@ -52,14 +55,12 @@ class ExecutionContract:
         capability_set: list[str],
         execution_domain: str,
         resource_limits: dict[str, int],
-        deterministic_seed: int
+        deterministic_seed: int,
     ) -> "ExecutionContract":
         """Create new execution contract"""
         from datetime import UTC, datetime
 
-        contract_id = cls._generate_contract_id(
-            tenant_id, capability_set, deterministic_seed
-        )
+        contract_id = cls._generate_contract_id(tenant_id, capability_set, deterministic_seed)
 
         contract = cls(
             contract_id=contract_id,
@@ -70,7 +71,7 @@ class ExecutionContract:
             deterministic_seed=deterministic_seed,
             timestamp=datetime.now(UTC).isoformat(),
             contract_hash="",  # Will be calculated
-            protocol_version="1.0"
+            protocol_version="1.0",
         )
 
         # Calculate hash
@@ -109,19 +110,12 @@ class ExecutionContract:
             "execution_domain": self.execution_domain,
             "resource_limits": self.resource_limits,
             "deterministic_seed": self.deterministic_seed,
-            "protocol_version": self.protocol_version
+            "protocol_version": self.protocol_version,
         }
-        return hashlib.sha256(
-            json.dumps(data, sort_keys=True).encode()
-        ).hexdigest()
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
     @classmethod
-    def _generate_contract_id(
-        cls,
-        tenant_id: str,
-        capability_set: list[str],
-        seed: int
-    ) -> str:
+    def _generate_contract_id(cls, tenant_id: str, capability_set: list[str], seed: int) -> str:
         """Generate deterministic contract ID"""
         data = f"{tenant_id}:{sorted(capability_set)}:{seed}:1.0"
         hash_part = hashlib.sha256(data.encode()).hexdigest()[:16]
@@ -131,6 +125,7 @@ class ExecutionContract:
 @dataclass
 class ExecutionResult:
     """Result of sandbox execution"""
+
     success: bool
     output: Any
     error: str | None
@@ -163,10 +158,7 @@ class SandboxInterface(Protocol):
         ...
 
     async def execute(
-        self,
-        contract: ExecutionContract,
-        code: str,
-        inputs: dict[str, Any]
+        self, contract: ExecutionContract, code: str, inputs: dict[str, Any]
     ) -> ExecutionResult:
         """
         Execute code in sandbox.
@@ -182,11 +174,7 @@ class SandboxInterface(Protocol):
         ...
 
     async def verify_replay(
-        self,
-        contract: ExecutionContract,
-        code: str,
-        inputs: dict[str, Any],
-        expected_hash: str
+        self, contract: ExecutionContract, code: str, inputs: dict[str, Any], expected_hash: str
     ) -> bool:
         """
         Verify replay produces identical result.
@@ -219,11 +207,7 @@ class SandboxRegistry:
         self._sandboxes: dict[SandboxType, SandboxInterface] = {}
         self._default_type: SandboxType | None = None
 
-    def register(
-        self,
-        sandbox: SandboxInterface,
-        is_default: bool = False
-    ) -> bool:
+    def register(self, sandbox: SandboxInterface, is_default: bool = False) -> bool:
         """
         Register sandbox backend.
 
@@ -242,9 +226,7 @@ class SandboxRegistry:
         return True
 
     def get_sandbox(
-        self,
-        sandbox_type: SandboxType | None = None,
-        contract: ExecutionContract | None = None
+        self, sandbox_type: SandboxType | None = None, contract: ExecutionContract | None = None
     ) -> SandboxInterface:
         """
         Get sandbox for execution.
@@ -286,10 +268,7 @@ class SandboxRegistry:
         """List registered sandbox types"""
         return list(self._sandboxes.keys())
 
-    def get_capabilities(
-        self,
-        sandbox_type: SandboxType | None = None
-    ) -> SandboxCapabilities:
+    def get_capabilities(self, sandbox_type: SandboxType | None = None) -> SandboxCapabilities:
         """Get capabilities of sandbox"""
         sandbox = self.get_sandbox(sandbox_type)
         return sandbox.capabilities
@@ -327,9 +306,7 @@ class SandboxRegistry:
         return None
 
     def generate_sandbox_identity(
-        self,
-        sandbox_type: SandboxType,
-        contract: ExecutionContract
+        self, sandbox_type: SandboxType, contract: ExecutionContract
     ) -> str:
         """
         Generate cryptographic identity for sandbox execution.
@@ -346,11 +323,9 @@ class SandboxRegistry:
             "contract_id": contract.contract_id,
             "tenant_id": contract.tenant_id,
             "seed": contract.deterministic_seed,
-            "protocol_version": self.PROTOCOL_VERSION
+            "protocol_version": self.PROTOCOL_VERSION,
         }
-        return hashlib.sha256(
-            json.dumps(data, sort_keys=True).encode()
-        ).hexdigest()
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
 # Test-only sandbox implementation
@@ -358,6 +333,7 @@ class ProcessSandbox:
     """Test-only worker sandbox for lightweight unit tests.
     Explicitly marked as simulated. Not suitable for production untrusted code execution.
     """
+
     is_test_only: bool = True
     is_simulated: bool = True
 
@@ -370,7 +346,7 @@ class ProcessSandbox:
             supports_capabilities=True,
             max_memory_mb=512,
             max_cpu_seconds=60,
-            protocol_version="1.0"
+            protocol_version="1.0",
         )
 
     @property
@@ -382,10 +358,7 @@ class ProcessSandbox:
         return self._capabilities
 
     async def execute(
-        self,
-        contract: ExecutionContract,
-        code: str,
-        inputs: dict[str, Any]
+        self, contract: ExecutionContract, code: str, inputs: dict[str, Any]
     ) -> ExecutionResult:
         """Run simulated sandbox code in a disposable child process."""
         import textwrap
@@ -421,7 +394,7 @@ class ProcessSandbox:
                 execution_time_ms=elapsed,
                 memory_used_mb=0,
                 result_hash=result_hash,
-                protocol_version="1.0"
+                protocol_version="1.0",
             )
 
         except Exception as e:
@@ -434,15 +407,11 @@ class ProcessSandbox:
                 execution_time_ms=elapsed,
                 memory_used_mb=0,
                 result_hash="",
-                protocol_version="1.0"
+                protocol_version="1.0",
             )
 
     async def verify_replay(
-        self,
-        contract: ExecutionContract,
-        code: str,
-        inputs: dict[str, Any],
-        expected_hash: str
+        self, contract: ExecutionContract, code: str, inputs: dict[str, Any], expected_hash: str
     ) -> bool:
         """Verify replay"""
         result = await self.execute(contract, code, inputs)
@@ -451,9 +420,7 @@ class ProcessSandbox:
     def _hash_result(self, output: Any) -> str:
         """Hash execution result"""
         data = {"output": str(output), "protocol_version": "1.0"}
-        return hashlib.sha256(
-            json.dumps(data, sort_keys=True).encode()
-        ).hexdigest()
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
 __all__ = [
@@ -463,5 +430,5 @@ __all__ = [
     "SandboxCapabilities",
     "SandboxInterface",
     "SandboxRegistry",
-    "SandboxType"
+    "SandboxType",
 ]

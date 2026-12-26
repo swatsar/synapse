@@ -4,6 +4,7 @@ The result is a Qwen-derived Synapse model, never a from-scratch model. The
 original base and adapter are left untouched; only a staging directory is
 written, then atomically promoted to the final path.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -59,7 +60,9 @@ def _tree_digest(path: Path) -> str:
 
 
 def merge_lora_adapter(
-    *, base_path: str | Path, adapter_path: str | Path,
+    *,
+    base_path: str | Path,
+    adapter_path: str | Path,
     output_root: str | Path,
     expected_base_hash: str | None = None,
     expected_adapter_hash: str | None = None,
@@ -74,7 +77,10 @@ def merge_lora_adapter(
     root = Path(output_root).expanduser().resolve()
     if not (base / "config.json").is_file() or not (base / "model.safetensors").is_file():
         raise MergeRefused("base checkpoint is incomplete")
-    if not (adapter / "adapter_config.json").is_file() or not (adapter / "adapter_model.safetensors").is_file():
+    if (
+        not (adapter / "adapter_config.json").is_file()
+        or not (adapter / "adapter_model.safetensors").is_file()
+    ):
         raise MergeRefused("adapter artifact is incomplete")
     base_hash = _tree_digest(base)
     adapter_hash = _tree_digest(adapter)
@@ -131,28 +137,54 @@ def merge_lora_adapter(
             raise MergeRefused("derived artifact already exists")
         os.replace(staging, final)
         return MergeEvidence(
-            status="completed", derived_id=DERIVED_ID, output_path=str(final),
-            base_path=str(base), adapter_path=str(adapter), base_hash=base_hash,
-            adapter_hash=adapter_hash, merged_hash=merged_hash,
-            changed_tensors=changed, total_tensors=len(before), finite=finite,
-            tokenizer_ok=tokenizer_ok, config_ok=config_ok,
+            status="completed",
+            derived_id=DERIVED_ID,
+            output_path=str(final),
+            base_path=str(base),
+            adapter_path=str(adapter),
+            base_hash=base_hash,
+            adapter_hash=adapter_hash,
+            merged_hash=merged_hash,
+            changed_tensors=changed,
+            total_tensors=len(before),
+            finite=finite,
+            tokenizer_ok=tokenizer_ok,
+            config_ok=config_ok,
         )
     except MergeRefused as exc:
         shutil.rmtree(staging, ignore_errors=True)
         return MergeEvidence(
-            status="refused", derived_id=DERIVED_ID, output_path="",
-            base_path=str(base), adapter_path=str(adapter), base_hash=base_hash,
-            adapter_hash=adapter_hash, merged_hash="", changed_tensors=0,
-            total_tensors=0, finite=False, tokenizer_ok=False, config_ok=False,
+            status="refused",
+            derived_id=DERIVED_ID,
+            output_path="",
+            base_path=str(base),
+            adapter_path=str(adapter),
+            base_hash=base_hash,
+            adapter_hash=adapter_hash,
+            merged_hash="",
+            changed_tensors=0,
+            total_tensors=0,
+            finite=False,
+            tokenizer_ok=False,
+            config_ok=False,
             error=str(exc),
         )
     except Exception as exc:  # never leave a partial artifact behind
         shutil.rmtree(staging, ignore_errors=True)
         return MergeEvidence(
-            status="failed", derived_id=DERIVED_ID, output_path="",
-            base_path=str(base), adapter_path=str(adapter), base_hash=base_hash,
-            adapter_hash=adapter_hash, merged_hash="", changed_tensors=0,
-            total_tensors=0, finite=False, tokenizer_ok=False, config_ok=False,
+            status="failed",
+            derived_id=DERIVED_ID,
+            output_path="",
+            base_path=str(base),
+            adapter_path=str(adapter),
+            base_hash=base_hash,
+            adapter_hash=adapter_hash,
+            merged_hash="",
+            changed_tensors=0,
+            total_tensors=0,
+            finite=False,
+            tokenizer_ok=False,
+            config_ok=False,
             error=f"{type(exc).__name__}: {exc}"[:500],
         )
 
@@ -179,24 +211,34 @@ def reload_and_check(path: str | Path, *, prompt: str = "Повтори: Synapse
         inputs = tokenizer(prompt, return_tensors="pt")
         with torch.inference_mode():
             output = model.generate(
-                **inputs, max_new_tokens=8, do_sample=False,
+                **inputs,
+                max_new_tokens=8,
+                do_sample=False,
                 pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
             )
-        text = tokenizer.decode(output[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+        text = tokenizer.decode(output[0][inputs["input_ids"].shape[1] :], skip_special_tokens=True)
         return {
-            "success": True, "status": "healthy", "path": str(target),
-            "load_time_seconds": load_time, "output": text,
+            "success": True,
+            "status": "healthy",
+            "path": str(target),
+            "load_time_seconds": load_time,
+            "output": text,
             "output_digest": hashlib.sha256(text.encode("utf-8")).hexdigest(),
             "protocol_version": PROTOCOL_VERSION,
         }
     except Exception as exc:
         return {
-            "success": False, "status": "reload_failed",
+            "success": False,
+            "status": "reload_failed",
             "error": f"{type(exc).__name__}: {exc}"[:500],
         }
 
 
 __all__ = [
-    "DERIVED_ID", "PROTOCOL_VERSION", "MergeEvidence", "MergeRefused",
-    "merge_lora_adapter", "reload_and_check",
+    "DERIVED_ID",
+    "PROTOCOL_VERSION",
+    "MergeEvidence",
+    "MergeRefused",
+    "merge_lora_adapter",
+    "reload_and_check",
 ]

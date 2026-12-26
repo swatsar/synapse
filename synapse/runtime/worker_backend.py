@@ -41,6 +41,7 @@ def _context_workspace_root(context: ExecutionContext | None) -> str | None:
         return str(Path(env_root).expanduser().resolve())
     return str(Path.cwd().resolve()) if Path.cwd().exists() else None
 
+
 # Environment variables safe to propagate to worker subprocesses
 SAFE_ENV_VARS = {
     "PATH",
@@ -279,7 +280,9 @@ class IsolatedWorkerBackend:
         # Always include project root in PYTHONPATH
         root = str(Path(__file__).resolve().parent.parent.parent)
         existing_pythonpath = clean.get("PYTHONPATH", "")
-        clean["PYTHONPATH"] = f"{root}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else root
+        clean["PYTHONPATH"] = (
+            f"{root}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else root
+        )
         clean["PYTHONUNBUFFERED"] = "1"
         return clean
 
@@ -353,7 +356,9 @@ class IsolatedWorkerBackend:
             "target_type": target_type,
             "file_path": os.fspath(file_path) if file_path is not None else None,
             "source_code": source_code,
-            "callable": _callable_reference(handler_callable) if target_type == "callable" else None,
+            "callable": (
+                _callable_reference(handler_callable) if target_type == "callable" else None
+            ),
             "params": params,
             "context_data": context_data,
             "isolation_type": iso.value if hasattr(iso, "value") else str(iso),
@@ -416,7 +421,9 @@ class IsolatedWorkerBackend:
 
             if not os.path.exists(output_path):
                 stderr_text = stderr_data.decode("utf-8", errors="replace")
-                raise RuntimeError(f"Worker process crashed without output (exit code {proc.returncode}): {stderr_text}")
+                raise RuntimeError(
+                    f"Worker process crashed without output (exit code {proc.returncode}): {stderr_text}"
+                )
 
             # Results cross from the worker back into the trusted parent.
             with open(output_path, encoding="utf-8") as f:

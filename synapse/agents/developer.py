@@ -13,6 +13,7 @@ Implements the full CreateSkill pipeline:
 
 On every step an audit event is emitted.
 """
+
 import ast
 import asyncio
 import logging
@@ -30,20 +31,34 @@ logger = logging.getLogger(__name__)
 
 # Dangerous AST node types / names that must be blocked
 BLOCKED_BUILTINS = {
-    "eval", "exec", "compile", "__import__", "breakpoint",
-    "open",        # allowed only via fs-capability, not raw
+    "eval",
+    "exec",
+    "compile",
+    "__import__",
+    "breakpoint",
+    "open",  # allowed only via fs-capability, not raw
     "input",
 }
 BLOCKED_MODULES = {
-    "os", "sys", "subprocess", "shutil", "socket",
-    "ctypes", "pickle", "marshal", "shelve",
-    "importlib", "builtins", "__builtins__",
+    "os",
+    "sys",
+    "subprocess",
+    "shutil",
+    "socket",
+    "ctypes",
+    "pickle",
+    "marshal",
+    "shelve",
+    "importlib",
+    "builtins",
+    "__builtins__",
 }
 
 
 @dataclass
 class GeneratedSkill:
     """A skill produced by DeveloperAgent — not yet active."""
+
     skill_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     name: str = ""
     version: str = "1.0.0"
@@ -346,19 +361,25 @@ class DeveloperAgent:
                 protocol_version=self.protocol_version,
             )
 
-            return {"status": "registered", "skill_id": skill.skill_id, "protocol_version": PROTOCOL_VERSION}
+            return {
+                "status": "registered",
+                "skill_id": skill.skill_id,
+                "protocol_version": PROTOCOL_VERSION,
+            }
 
         except (ValueError, TypeError, OSError) as e:
-            audit(event="skill_registration_failed", error=str(e), protocol_version=self.protocol_version)
+            audit(
+                event="skill_registration_failed",
+                error=str(e),
+                protocol_version=self.protocol_version,
+            )
             return {"status": "error", "error": str(e), "protocol_version": PROTOCOL_VERSION}
 
     # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
 
-    async def _generate_implementation(
-        self, task: str, name: str, class_name: str
-    ) -> str:
+    async def _generate_implementation(self, task: str, name: str, class_name: str) -> str:
         """Generate the body of execute() via LLM or structured fallback."""
         if self.llm_provider:
             prompt = self._build_prompt(task, name, class_name)
@@ -428,7 +449,7 @@ RESPOND WITH ONLY PYTHON CODE, no markdown, no explanations."""
         if any(k in task_lower for k in ["read file", "open file", "load file"]):
             return (
                 'path = kwargs.get("path", ".")\n'
-                'from pathlib import Path\n'
+                "from pathlib import Path\n"
                 'content = Path(path).read_text(encoding="utf-8")\n'
                 'result = {"path": path, "content": content, "size": len(content)}'
             )
@@ -436,45 +457,45 @@ RESPOND WITH ONLY PYTHON CODE, no markdown, no explanations."""
             return (
                 'path = kwargs.get("path", "output.txt")\n'
                 'content = kwargs.get("content", "")\n'
-                'from pathlib import Path\n'
+                "from pathlib import Path\n"
                 'Path(path).write_text(content, encoding="utf-8")\n'
                 'result = {"path": path, "bytes_written": len(content)}'
             )
         # HTTP request
         if any(k in task_lower for k in ["http", "fetch", "request", "api", "url", "web"]):
             return (
-                'import httpx, asyncio\n'
+                "import httpx, asyncio\n"
                 'url = kwargs.get("url", "https://httpbin.org/get")\n'
-                'async with httpx.AsyncClient(timeout=10) as client:\n'
-                '    resp = await client.get(url)\n'
+                "async with httpx.AsyncClient(timeout=10) as client:\n"
+                "    resp = await client.get(url)\n"
                 'result = {"url": url, "status_code": resp.status_code, "content": resp.text[:2000]}'
             )
         # JSON processing
         if any(k in task_lower for k in ["json", "parse", "convert"]):
             return (
-                'import json\n'
+                "import json\n"
                 'data = kwargs.get("data", "{}")\n'
-                'parsed = json.loads(data) if isinstance(data, str) else data\n'
+                "parsed = json.loads(data) if isinstance(data, str) else data\n"
                 'result = {"parsed": parsed, "keys": list(parsed.keys()) if isinstance(parsed, dict) else []}'
             )
         # Search / text analysis
         if any(k in task_lower for k in ["search", "find", "analyze", "text"]):
             return (
-                'import re\n'
+                "import re\n"
                 'text = kwargs.get("text", "")\n'
                 'pattern = kwargs.get("pattern", r"\\w+")\n'
-                'matches = re.findall(pattern, text)\n'
+                "matches = re.findall(pattern, text)\n"
                 'result = {"matches": matches[:100], "count": len(matches)}'
             )
         # Generic fallback
         return (
-            f'# Auto-generated handler for: {task[:60]}\n'
-            'params = {k: v for k, v in kwargs.items()}\n'
-            'result = {\n'
+            f"# Auto-generated handler for: {task[:60]}\n"
+            "params = {k: v for k, v in kwargs.items()}\n"
+            "result = {\n"
             '    "task": "' + name + '",\n'
             '    "params_received": list(params.keys()),\n'
             '    "message": "Task handler ready — implement specific logic here",\n'
-            '}'
+            "}"
         )
 
     def _ast_security_scan(self, code: str) -> list[str]:
@@ -505,8 +526,16 @@ RESPOND WITH ONLY PYTHON CODE, no markdown, no explanations."""
                         issues.append(f"Blocked builtin: {node.func.id}()")
                 elif isinstance(node.func, ast.Attribute):
                     full = f"{getattr(node.func.value, 'id', '?')}.{node.func.attr}"
-                    if any(blocked in full for blocked in ["os.system", "os.popen", "subprocess.Popen",
-                                                            "subprocess.run", "subprocess.call"]):
+                    if any(
+                        blocked in full
+                        for blocked in [
+                            "os.system",
+                            "os.popen",
+                            "subprocess.Popen",
+                            "subprocess.run",
+                            "subprocess.call",
+                        ]
+                    ):
                         issues.append(f"Blocked call: {full}()")
 
         return issues
@@ -532,10 +561,17 @@ RESPOND WITH ONLY PYTHON CODE, no markdown, no explanations."""
     def _infer_risk(self, caps: list[str]) -> int:
         """Infer risk level 1-5 from capability list."""
         risk_map = {
-            "fs:delete": 4, "fs:execute": 5, "os:process": 4,
-            "net:scan": 4, "sys:shutdown": 5, "code:execute": 5,
-            "fs:write": 2, "net:http": 2, "fs:read": 1,
-            "memory:write": 2, "memory:read": 1,
+            "fs:delete": 4,
+            "fs:execute": 5,
+            "os:process": 4,
+            "net:scan": 4,
+            "sys:shutdown": 5,
+            "code:execute": 5,
+            "fs:write": 2,
+            "net:http": 2,
+            "fs:read": 1,
+            "memory:write": 2,
+            "memory:read": 1,
         }
         return max((risk_map.get(c, 1) for c in caps), default=1)
 
@@ -554,6 +590,7 @@ RESPOND WITH ONLY PYTHON CODE, no markdown, no explanations."""
         from synapse.runtime.worker_backend import SourceSkillHandler
 
         if not skill.passed_ast_scan or self._ast_security_scan(skill.code):
+
             async def blocked_handler(**kwargs):
                 return {"status": "blocked", "error": "Skill failed security scan"}
 

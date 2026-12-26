@@ -27,7 +27,9 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _run(args: list[str], env: dict[str, str] | None = None, log_path: Path | None = None) -> subprocess.Popen:
+def _run(
+    args: list[str], env: dict[str, str] | None = None, log_path: Path | None = None
+) -> subprocess.Popen:
     handle = open(log_path, "w", encoding="utf-8") if log_path else subprocess.PIPE
     return subprocess.Popen(
         [sys.executable, "-m", *args],
@@ -39,7 +41,9 @@ def _run(args: list[str], env: dict[str, str] | None = None, log_path: Path | No
     )
 
 
-def _post(url: str, payload: dict[str, Any], context=None, token: str | None = None) -> dict[str, Any]:
+def _post(
+    url: str, payload: dict[str, Any], context=None, token: str | None = None
+) -> dict[str, Any]:
     headers = {"Content-Type": "application/json"}
     if token:
         headers["X-Core-Token"] = token
@@ -71,15 +75,33 @@ class RuntimeFixture:
         self.node: subprocess.Popen | None = None
 
     def start_core(self) -> None:
-        _run([
-            "synapse.node.core", "init",
-            "--state-dir", str(self.root), "--api-token", API_TOKEN,
-        ], self.env).wait(timeout=30)
-        self.core = _run([
-            "synapse.node.core", "serve",
-            "--state-dir", str(self.root), "--api-token", API_TOKEN,
-            "--host", "127.0.0.1", "--port", str(self.port),
-        ], self.env, self.root / "core.log")
+        _run(
+            [
+                "synapse.node.core",
+                "init",
+                "--state-dir",
+                str(self.root),
+                "--api-token",
+                API_TOKEN,
+            ],
+            self.env,
+        ).wait(timeout=30)
+        self.core = _run(
+            [
+                "synapse.node.core",
+                "serve",
+                "--state-dir",
+                str(self.root),
+                "--api-token",
+                API_TOKEN,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(self.port),
+            ],
+            self.env,
+            self.root / "core.log",
+        )
         context = ssl.create_default_context(cafile=str(self.root / "ca_cert.pem"))
         deadline = time.time() + 20
         while time.time() < deadline:
@@ -105,6 +127,7 @@ class RuntimeFixture:
                     try:
                         if child.is_dir():
                             import shutil
+
                             shutil.rmtree(child, ignore_errors=True)
                         else:
                             child.unlink(missing_ok=True)
@@ -123,25 +146,53 @@ class RuntimeFixture:
                     except subprocess.TimeoutExpired:
                         self.core.kill()
                 time.sleep(0.2 * (attempt + 1))
-        raise AssertionError(f"core did not start after {attempts} attempts; see core.log") from last_error
+        raise AssertionError(
+            f"core did not start after {attempts} attempts; see core.log"
+        ) from last_error
 
-    def enroll_and_start_node(self, node_id: str = "node-01", tenant: str = "local") -> tuple[str, str]:
-        token = _run([
-            "synapse.node.core", "enroll-token",
-            "--state-dir", str(self.root), "--tenant", tenant,
-            "--capability", "node:inspect", "--ttl", "120",
-        ], self.env).stdout.read().strip()
+    def enroll_and_start_node(
+        self, node_id: str = "node-01", tenant: str = "local"
+    ) -> tuple[str, str]:
+        token = (
+            _run(
+                [
+                    "synapse.node.core",
+                    "enroll-token",
+                    "--state-dir",
+                    str(self.root),
+                    "--tenant",
+                    tenant,
+                    "--capability",
+                    "node:inspect",
+                    "--ttl",
+                    "120",
+                ],
+                self.env,
+            )
+            .stdout.read()
+            .strip()
+        )
         node_dir = self.root.parent / f"node-{node_id}"
         node_dir.mkdir(parents=True, exist_ok=True)
-        self.node = _run([
-            "synapse.node.daemon",
-            "--core-url", self.base,
-            "--ca-cert", str(self.root / "ca_cert.pem"),
-            "--state-dir", str(node_dir),
-            "--node-id", node_id,
-            "--tenant", tenant,
-            "--enroll-token", token,
-        ], self.env, node_dir / "node.log")
+        self.node = _run(
+            [
+                "synapse.node.daemon",
+                "--core-url",
+                self.base,
+                "--ca-cert",
+                str(self.root / "ca_cert.pem"),
+                "--state-dir",
+                str(node_dir),
+                "--node-id",
+                node_id,
+                "--tenant",
+                tenant,
+                "--enroll-token",
+                token,
+            ],
+            self.env,
+            node_dir / "node.log",
+        )
         store = NodeRuntimeStore(self.root / "node_runtime.sqlite3")
         # The server persists the node before the client receives its certificate.
         # The daemon writes identity.json last, after both TLS files are closed.
@@ -160,7 +211,8 @@ class RuntimeFixture:
         while time.time() < deadline and store.get_node(node_id) is None:
             time.sleep(0.1)
         _post(
-            f"{self.base}/api/v1/node/{node_id}/trust", {},
+            f"{self.base}/api/v1/node/{node_id}/trust",
+            {},
             context=ssl.create_default_context(cafile=str(self.root / "ca_cert.pem")),
             token=API_TOKEN,
         )
@@ -193,7 +245,9 @@ def runtime(tmp_path):
         fixture.stop()
 
 
-def _inspect_ready_node(runtime, node_id: str, timeout_seconds: int = 15, attempts: int = 3) -> dict:
+def _inspect_ready_node(
+    runtime, node_id: str, timeout_seconds: int = 15, attempts: int = 3
+) -> dict:
     """Dispatch read-only /node/inspect with bounded readiness retries.
 
     /node/inspect is read-only. Retry only transport timeouts and not-yet-ready
@@ -338,7 +392,9 @@ def test_forged_and_stale_receipts_are_rejected_over_network(runtime):
         "protocol_version": "1.0",
     }
     context = ssl.create_default_context(cafile=str(runtime.root / "ca_cert.pem"))
-    context.load_cert_chain(str(Path(node_dir) / "node_cert.pem"), str(Path(node_dir) / "node_key.pem"))
+    context.load_cert_chain(
+        str(Path(node_dir) / "node_cert.pem"), str(Path(node_dir) / "node_key.pem")
+    )
     rejected = _post(
         f"{runtime.base}/node/v1/result",
         {"node_id": "node-01", "receipt": receipt},

@@ -4,6 +4,7 @@ The engine owns lifecycle transitions, leases, approvals, budgets, and costs.
 Every state-changing operation uses an atomic compare-and-set so a stale worker
 cannot overwrite a newer owner or terminal outcome.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -45,8 +46,7 @@ class WorkEngine:
             await self._db.execute("PRAGMA foreign_keys=ON")
             await self._db.execute("PRAGMA busy_timeout=15000")
             await self._db.execute("PRAGMA journal_mode=WAL")
-            await self._db.executescript(
-                """
+            await self._db.executescript("""
                 CREATE TABLE IF NOT EXISTS tasks(
                     id TEXT PRIMARY KEY, project_id TEXT, title TEXT NOT NULL,
                     description TEXT NOT NULL, status TEXT NOT NULL,
@@ -79,20 +79,15 @@ class WorkEngine:
                     output_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL,
                     recorded_at TEXT NOT NULL
                 );
-                """
-            )
+                """)
             # Older databases predate checkpoint linkage; add the column in
             # place so existing task/run history is preserved.
             task_columns = {
                 row["name"]
-                for row in await (await self._db.execute(
-                    "PRAGMA table_info(tasks)"
-                )).fetchall()
+                for row in await (await self._db.execute("PRAGMA table_info(tasks)")).fetchall()
             }
             if "checkpoint_id" not in task_columns:
-                await self._db.execute(
-                    "ALTER TABLE tasks ADD COLUMN checkpoint_id TEXT"
-                )
+                await self._db.execute("ALTER TABLE tasks ADD COLUMN checkpoint_id TEXT")
             await self._db.commit()
         return self._db
 
@@ -115,10 +110,22 @@ class WorkEngine:
                 "budget_id, version, lease_owner, lease_token, lease_expires, "
                 "checkpoint_id, created_at"
                 ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (task.id, task.project_id, task.title, task.description,
-                 task.status.value, task.priority, int(task.exclusive),
-                 task.budget_id, task.version, None, None, None,
-                 task.checkpoint_id, task.created_at),
+                (
+                    task.id,
+                    task.project_id,
+                    task.title,
+                    task.description,
+                    task.status.value,
+                    task.priority,
+                    int(task.exclusive),
+                    task.budget_id,
+                    task.version,
+                    None,
+                    None,
+                    None,
+                    task.checkpoint_id,
+                    task.created_at,
+                ),
             )
             await db.commit()
         return task
@@ -168,9 +175,9 @@ class WorkEngine:
         target = self._status(target)
         async with self._lock:
             db = await self._conn()
-            row = await (await db.execute(
-                "SELECT status, version FROM tasks WHERE id=?", (task_id,)
-            )).fetchone()
+            row = await (
+                await db.execute("SELECT status, version FROM tasks WHERE id=?", (task_id,))
+            ).fetchone()
             if row is None:
                 return None
             current = WorkStatus(row["status"])
@@ -192,10 +199,20 @@ class WorkEngine:
             new_version = int(row["version"]) + 1
             await db.execute(
                 "INSERT INTO work_events(entity_type,entity_id,from_status,to_status,reason,version,created_at) VALUES(?,?,?,?,?,?,?)",
-                ("task", task_id, current.value, target.value, reason, new_version, datetime.now(UTC).isoformat()),
+                (
+                    "task",
+                    task_id,
+                    current.value,
+                    target.value,
+                    reason,
+                    new_version,
+                    datetime.now(UTC).isoformat(),
+                ),
             )
             await db.commit()
-            result = await (await db.execute("SELECT * FROM tasks WHERE id=?", (task_id,))).fetchone()
+            result = await (
+                await db.execute("SELECT * FROM tasks WHERE id=?", (task_id,))
+            ).fetchone()
         return dict(result)
 
     async def transition_run(
@@ -210,9 +227,9 @@ class WorkEngine:
         target = self._status(target)
         async with self._lock:
             db = await self._conn()
-            row = await (await db.execute(
-                "SELECT status, revision FROM runs WHERE id=?", (run_id,)
-            )).fetchone()
+            row = await (
+                await db.execute("SELECT status, revision FROM runs WHERE id=?", (run_id,))
+            ).fetchone()
             if row is None:
                 return None
             current = WorkStatus(row["status"])
@@ -234,7 +251,15 @@ class WorkEngine:
             revision = int(row["revision"]) + 1
             await db.execute(
                 "INSERT INTO work_events(entity_type,entity_id,from_status,to_status,reason,version,created_at) VALUES(?,?,?,?,?,?,?)",
-                ("run", run_id, current.value, target.value, reason, revision, datetime.now(UTC).isoformat()),
+                (
+                    "run",
+                    run_id,
+                    current.value,
+                    target.value,
+                    reason,
+                    revision,
+                    datetime.now(UTC).isoformat(),
+                ),
             )
             await db.commit()
             result = await (await db.execute("SELECT * FROM runs WHERE id=?", (run_id,))).fetchone()
@@ -249,9 +274,11 @@ class WorkEngine:
         expiry = (now + timedelta(seconds=lease_seconds)).isoformat()
         async with self._lock:
             db = await self._conn()
-            row = await (await db.execute(
-                "SELECT status, version, lease_expires FROM tasks WHERE id=?", (task_id,)
-            )).fetchone()
+            row = await (
+                await db.execute(
+                    "SELECT status, version, lease_expires FROM tasks WHERE id=?", (task_id,)
+                )
+            ).fetchone()
             if row is None:
                 return None
             status = WorkStatus(row["status"])
@@ -262,7 +289,15 @@ class WorkEngine:
             cur = await db.execute(
                 "UPDATE tasks SET status=?, lease_owner=?, lease_token=?, lease_expires=?, version=version+1 "
                 "WHERE id=? AND version=? AND (lease_expires IS NULL OR lease_expires <= ?)",
-                (WorkStatus.LEASED.value, owner_id, token, expiry, task_id, row["version"], now.isoformat()),
+                (
+                    WorkStatus.LEASED.value,
+                    owner_id,
+                    token,
+                    expiry,
+                    task_id,
+                    row["version"],
+                    now.isoformat(),
+                ),
             )
             if cur.rowcount != 1:
                 await db.rollback()
@@ -270,7 +305,15 @@ class WorkEngine:
             version = int(row["version"]) + 1
             await db.execute(
                 "INSERT INTO work_events(entity_type,entity_id,from_status,to_status,reason,version,created_at) VALUES(?,?,?,?,?,?,?)",
-                ("task", task_id, status.value, WorkStatus.LEASED.value, f"lease:{owner_id}", version, now.isoformat()),
+                (
+                    "task",
+                    task_id,
+                    status.value,
+                    WorkStatus.LEASED.value,
+                    f"lease:{owner_id}",
+                    version,
+                    now.isoformat(),
+                ),
             )
             await db.commit()
         return Lease(task_id, owner_id, token, expiry, version)
@@ -292,9 +335,12 @@ class WorkEngine:
                 "WHERE id=? AND status IN (?,?) AND lease_owner=? AND lease_token=? "
                 "AND lease_expires >= ?",
                 (
-                    expiry, lease.task_id,
-                    WorkStatus.LEASED.value, WorkStatus.RUNNING.value,
-                    lease.owner_id, lease.token,
+                    expiry,
+                    lease.task_id,
+                    WorkStatus.LEASED.value,
+                    WorkStatus.RUNNING.value,
+                    lease.owner_id,
+                    lease.token,
                     datetime.now(UTC).isoformat(),
                 ),
             )
@@ -306,10 +352,12 @@ class WorkEngine:
         status = self._status(status)
         async with self._lock:
             db = await self._conn()
-            row = await (await db.execute(
-                "SELECT status, version FROM tasks WHERE id=? AND lease_owner=? AND lease_token=?",
-                (lease.task_id, lease.owner_id, lease.token),
-            )).fetchone()
+            row = await (
+                await db.execute(
+                    "SELECT status, version FROM tasks WHERE id=? AND lease_owner=? AND lease_token=?",
+                    (lease.task_id, lease.owner_id, lease.token),
+                )
+            ).fetchone()
             if row is None:
                 return False
             current = WorkStatus(row["status"])
@@ -318,7 +366,14 @@ class WorkEngine:
             cur = await db.execute(
                 "UPDATE tasks SET status=?, lease_owner=NULL, lease_token=NULL, lease_expires=NULL, version=version+1 "
                 "WHERE id=? AND status=? AND lease_owner=? AND lease_token=? AND version=?",
-                (status.value, lease.task_id, current.value, lease.owner_id, lease.token, row["version"]),
+                (
+                    status.value,
+                    lease.task_id,
+                    current.value,
+                    lease.owner_id,
+                    lease.token,
+                    row["version"],
+                ),
             )
             if cur.rowcount != 1:
                 await db.rollback()
@@ -357,21 +412,18 @@ class WorkEngine:
         failed = 0
         async with self._lock:
             db = await self._conn()
-            rows = await (await db.execute(
-                "SELECT id, status, version FROM tasks "
-                "WHERE status IN (?,?) "
-                # ``<=`` matches checkout(): an expiry equal to now is already
-                # expired, and clock resolution can make the timestamps equal.
-                "AND (lease_expires IS NULL OR lease_expires <= ?)",
-                (WorkStatus.LEASED.value, WorkStatus.RUNNING.value, now),
-            )).fetchall()
+            rows = await (
+                await db.execute(
+                    "SELECT id, status, version FROM tasks " "WHERE status IN (?,?) "
+                    # ``<=`` matches checkout(): an expiry equal to now is already
+                    # expired, and clock resolution can make the timestamps equal.
+                    "AND (lease_expires IS NULL OR lease_expires <= ?)",
+                    (WorkStatus.LEASED.value, WorkStatus.RUNNING.value, now),
+                )
+            ).fetchall()
             for row in rows:
                 current = WorkStatus(row["status"])
-                target = (
-                    WorkStatus.QUEUED
-                    if current == WorkStatus.LEASED
-                    else WorkStatus.FAILED
-                )
+                target = WorkStatus.QUEUED if current == WorkStatus.LEASED else WorkStatus.FAILED
                 reason = (
                     "lease expired before restart"
                     if current == WorkStatus.LEASED
@@ -394,20 +446,29 @@ class WorkEngine:
                     "INSERT INTO work_events(entity_type,entity_id,from_status,to_status,"
                     "reason,version,created_at) VALUES(?,?,?,?,?,?,?)",
                     (
-                        "task", row["id"], current.value, target.value,
-                        f"restart-recovery: {reason}", version, now,
+                        "task",
+                        row["id"],
+                        current.value,
+                        target.value,
+                        f"restart-recovery: {reason}",
+                        version,
+                        now,
                     ),
                 )
 
                 # A run from the interrupted process cannot still be active.
-                run_rows = await (await db.execute(
-                    "SELECT id, status, revision FROM runs "
-                    "WHERE task_id=? AND status IN (?,?,?)",
-                    (
-                        row["id"], WorkStatus.QUEUED.value,
-                        WorkStatus.LEASED.value, WorkStatus.RUNNING.value,
-                    ),
-                )).fetchall()
+                run_rows = await (
+                    await db.execute(
+                        "SELECT id, status, revision FROM runs "
+                        "WHERE task_id=? AND status IN (?,?,?)",
+                        (
+                            row["id"],
+                            WorkStatus.QUEUED.value,
+                            WorkStatus.LEASED.value,
+                            WorkStatus.RUNNING.value,
+                        ),
+                    )
+                ).fetchall()
                 for run in run_rows:
                     run_revision = int(run["revision"]) + 1
                     updated = await db.execute(
@@ -421,9 +482,13 @@ class WorkEngine:
                         "INSERT INTO work_events(entity_type,entity_id,from_status,"
                         "to_status,reason,version,created_at) VALUES(?,?,?,?,?,?,?)",
                         (
-                            "run", run["id"], run["status"],
+                            "run",
+                            run["id"],
+                            run["status"],
                             WorkStatus.FAILED.value,
-                            f"restart-recovery: {reason}", run_revision, now,
+                            f"restart-recovery: {reason}",
+                            run_revision,
+                            now,
                         ),
                     )
             await db.commit()
@@ -434,13 +499,21 @@ class WorkEngine:
             db = await self._conn()
             await db.execute(
                 "INSERT INTO approvals VALUES(?,?,?,?,?,?)",
-                (approval.id, approval.task_id, approval.action, approval.decision.value,
-                 approval.scope, approval.decided_by),
+                (
+                    approval.id,
+                    approval.task_id,
+                    approval.action,
+                    approval.decision.value,
+                    approval.scope,
+                    approval.decided_by,
+                ),
             )
             await db.commit()
         return approval
 
-    async def decide_approval(self, approval_id: str, decision: ApprovalDecision, decided_by: str) -> bool:
+    async def decide_approval(
+        self, approval_id: str, decision: ApprovalDecision, decided_by: str
+    ) -> bool:
         async with self._lock:
             db = await self._conn()
             cur = await db.execute(
@@ -465,8 +538,16 @@ class WorkEngine:
             db = await self._conn()
             await db.execute(
                 "INSERT INTO costs VALUES(?,?,?,?,?,?,?,?)",
-                (cost.id, cost.run_id, cost.provider_id, cost.model_id, cost.input_tokens,
-                 cost.output_tokens, cost.cost_usd, cost.recorded_at),
+                (
+                    cost.id,
+                    cost.run_id,
+                    cost.provider_id,
+                    cost.model_id,
+                    cost.input_tokens,
+                    cost.output_tokens,
+                    cost.cost_usd,
+                    cost.recorded_at,
+                ),
             )
             await db.commit()
             return True
@@ -474,9 +555,11 @@ class WorkEngine:
     async def list_events(self, entity_id: str) -> list[dict[str, Any]]:
         async with self._lock:
             db = await self._conn()
-            rows = await (await db.execute(
-                "SELECT * FROM work_events WHERE entity_id=? ORDER BY id", (entity_id,)
-            )).fetchall()
+            rows = await (
+                await db.execute(
+                    "SELECT * FROM work_events WHERE entity_id=? ORDER BY id", (entity_id,)
+                )
+            ).fetchall()
         return [dict(row) for row in rows]
 
 

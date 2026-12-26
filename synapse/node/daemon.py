@@ -18,21 +18,29 @@ from synapse.node.protocol import PROTOCOL_VERSION, decode, encode
 from synapse.node.store import NodeRuntimeStore
 
 
-def _post(url: str, payload: dict[str, Any], context: ssl.SSLContext, timeout: float = 15.0) -> dict[str, Any]:
+def _post(
+    url: str, payload: dict[str, Any], context: ssl.SSLContext, timeout: float = 15.0
+) -> dict[str, Any]:
     target = urlsplit(url)
     if target.scheme != "https" or not target.hostname:
         raise ValueError("Expected an HTTPS URL with a host")
     data = encode(payload)
     response = httpx.post(
-        url, content=data, headers={"Content-Type": "application/json"},
-        verify=context, timeout=timeout, follow_redirects=False,
+        url,
+        content=data,
+        headers={"Content-Type": "application/json"},
+        verify=context,
+        timeout=timeout,
+        follow_redirects=False,
     )
     if not response.is_success:
         raise RuntimeError(f"HTTP {response.status_code}: {response.text[:300]}")
     return decode(response.content)
 
 
-def _ssl_context(ca_cert: Path, cert: Path | None = None, key: Path | None = None) -> ssl.SSLContext:
+def _ssl_context(
+    ca_cert: Path, cert: Path | None = None, key: Path | None = None
+) -> ssl.SSLContext:
     context = ssl.create_default_context(cafile=str(ca_cert))
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.check_hostname = True
@@ -65,17 +73,18 @@ def enroll(args) -> ssl.SSLContext:
     (state / "node_key.pem").write_text(enrollment["client_key"], encoding="utf-8")
     (state / "receipt_key.txt").write_text(enrollment["receipt_key"], encoding="utf-8")
     (state / "identity.json").write_text(
-        json.dumps({
-            "node_id": enrollment["node_id"],
-            "tenant_id": enrollment["tenant_id"],
-            "capabilities": enrollment["authorized_capabilities"],
-        }, sort_keys=True),
+        json.dumps(
+            {
+                "node_id": enrollment["node_id"],
+                "tenant_id": enrollment["tenant_id"],
+                "capabilities": enrollment["authorized_capabilities"],
+            },
+            sort_keys=True,
+        ),
         encoding="utf-8",
     )
     print(f"enrolled {enrollment['node_id']}", flush=True)
-    return _ssl_context(
-        Path(args.ca_cert), state / "node_cert.pem", state / "node_key.pem"
-    )
+    return _ssl_context(Path(args.ca_cert), state / "node_cert.pem", state / "node_key.pem")
 
 
 def run(args) -> int:
@@ -83,9 +92,7 @@ def run(args) -> int:
     if not (state / "node_cert.pem").exists():
         context = enroll(args)
     else:
-        context = _ssl_context(
-            Path(args.ca_cert), state / "node_cert.pem", state / "node_key.pem"
-        )
+        context = _ssl_context(Path(args.ca_cert), state / "node_cert.pem", state / "node_key.pem")
     identity = json.loads((state / "identity.json").read_text(encoding="utf-8"))
     node_id = identity["node_id"]
     tenant_id = identity["tenant_id"]
@@ -96,8 +103,7 @@ def run(args) -> int:
         try:
             _post(
                 f"{args.core_url}/node/v1/heartbeat",
-                {"node_id": node_id, "tenant_id": tenant_id,
-                 "protocol_version": PROTOCOL_VERSION},
+                {"node_id": node_id, "tenant_id": tenant_id, "protocol_version": PROTOCOL_VERSION},
                 context,
             )
             response = _post(
@@ -123,15 +129,21 @@ def run(args) -> int:
                     processed.add(dispatch["invocation_id"])
                     print("invalid dispatch delegation token", file=sys.stderr, flush=True)
                     continue
-                if not set(dispatch.get("delegated_capabilities") or []) <= set(identity["capabilities"]):
+                if not set(dispatch.get("delegated_capabilities") or []) <= set(
+                    identity["capabilities"]
+                ):
                     processed.add(dispatch["invocation_id"])
                     print("dispatch exceeds authorized capabilities", file=sys.stderr, flush=True)
                     continue
                 processed.add(dispatch["invocation_id"])
-                outcome = execute(dispatch["action_key"], {"invocation_id": dispatch["invocation_id"]})
-                executed_at = __import__("datetime").datetime.now(
-                    __import__("datetime").timezone.utc
-                ).isoformat()
+                outcome = execute(
+                    dispatch["action_key"], {"invocation_id": dispatch["invocation_id"]}
+                )
+                executed_at = (
+                    __import__("datetime")
+                    .datetime.now(__import__("datetime").timezone.utc)
+                    .isoformat()
+                )
                 receipt = {
                     "invocation_id": dispatch["invocation_id"],
                     "node_id": node_id,
@@ -149,14 +161,15 @@ def run(args) -> int:
                 receipt["_receipt_key"] = receipt_key
                 _post(
                     f"{args.core_url}/node/v1/result",
-                    {"node_id": node_id, "receipt": receipt,
-                     "protocol_version": PROTOCOL_VERSION},
+                    {"node_id": node_id, "receipt": receipt, "protocol_version": PROTOCOL_VERSION},
                     context,
                 )
         except (httpx.RequestError, TimeoutError) as exc:
             print(f"connection lost: {type(exc).__name__}", file=sys.stderr, flush=True)
         except Exception as exc:
-            print(f"node error: {type(exc).__name__}: {str(exc)[:300]}", file=sys.stderr, flush=True)
+            print(
+                f"node error: {type(exc).__name__}: {str(exc)[:300]}", file=sys.stderr, flush=True
+            )
         time.sleep(args.poll_interval)
     return 0
 

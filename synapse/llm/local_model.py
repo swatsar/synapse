@@ -7,6 +7,7 @@ Promoted LoRA adapters (the self-development output) are discovered next to the
 checkpoint and applied before generation, so training changes inference instead
 of only producing files on disk.
 """
+
 from __future__ import annotations
 
 PROTOCOL_VERSION: str = "1.0"
@@ -90,6 +91,7 @@ class LocalTransformersProvider:
     def _cuda_available() -> bool:
         try:
             import torch
+
             return bool(torch.cuda.is_available())
         except ImportError:
             return False
@@ -106,26 +108,33 @@ class LocalTransformersProvider:
             raise LocalModelUnavailable(f"local transformers runtime unavailable: {exc}") from exc
         dtype = torch.float16 if self.device == "cuda" else torch.float32
         # Offline load only. No Hub download or remote revision lookup.
-        tokenizer = AutoTokenizer.from_pretrained(str(self.model_path), local_files_only=True)  # nosec B615
+        tokenizer = AutoTokenizer.from_pretrained(
+            str(self.model_path), local_files_only=True
+        )  # nosec B615
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
         # Offline load only. No Hub download or remote revision lookup.
         model = AutoModelForCausalLM.from_pretrained(  # nosec B615
-            str(self.model_path), local_files_only=True, dtype=dtype,
+            str(self.model_path),
+            local_files_only=True,
+            dtype=dtype,
         )
         if self.adapter_path is not None:
             try:
                 from peft import PeftModel
 
                 model = PeftModel.from_pretrained(
-                    model, str(self.adapter_path), is_trainable=False,
+                    model,
+                    str(self.adapter_path),
+                    is_trainable=False,
                 )
                 self._adapter_applied = True
             except Exception as exc:  # a broken adapter must not kill base inference
                 self._adapter_error = f"{type(exc).__name__}: {exc}"
                 logger.warning(
                     "Promoted adapter could not be applied (%s): %s",
-                    self.adapter_path, exc,
+                    self.adapter_path,
+                    exc,
                 )
         model = model.to(self.device)
         model.eval()
@@ -143,10 +152,14 @@ class LocalTransformersProvider:
         return tokenizer, model
 
     def _generate_sync(
-        self, prompt: str, max_new_tokens: int = 2048,
-        *, enable_thinking: bool | None = None,
+        self,
+        prompt: str,
+        max_new_tokens: int = 2048,
+        *,
+        enable_thinking: bool | None = None,
     ) -> dict[str, Any]:
         import torch
+
         tokenizer, model = self._load()
         text = self._format_prompt(tokenizer, prompt, enable_thinking=enable_thinking)
         inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=4096)
@@ -159,7 +172,7 @@ class LocalTransformersProvider:
                 pad_token_id=tokenizer.pad_token_id,
                 eos_token_id=tokenizer.eos_token_id,
             )
-        generated = output[0, inputs["input_ids"].shape[1]:]
+        generated = output[0, inputs["input_ids"].shape[1] :]
         output_tokens = int(generated.shape[0])
         # A length-limited generation is reported honestly so callers can warn
         # the user instead of presenting a cut-off sentence as complete.
@@ -174,7 +187,10 @@ class LocalTransformersProvider:
             "adapter_path": str(self.adapter_path) if self.adapter_path else None,
             "adapter_applied": self.adapter_applied,
             "adapter_error": self.adapter_error,
-            "usage": {"input_tokens": int(inputs["input_ids"].shape[1]), "output_tokens": output_tokens},
+            "usage": {
+                "input_tokens": int(inputs["input_ids"].shape[1]),
+                "output_tokens": output_tokens,
+            },
         }
 
     @staticmethod
@@ -254,7 +270,9 @@ def _adapter_cache_key(adapter_path: Path | None) -> str:
         return str(adapter_path)
 
 
-def get_local_provider(model_path: str | Path, *, device: str | None = None) -> LocalTransformersProvider:
+def get_local_provider(
+    model_path: str | Path, *, device: str | None = None
+) -> LocalTransformersProvider:
     """Return a process-wide provider so the weights are loaded once.
 
     Loading a local checkpoint from disk takes tens of seconds on CPU. Reusing
@@ -277,14 +295,14 @@ def get_local_provider(model_path: str | Path, *, device: str | None = None) -> 
             stale = [
                 existing
                 for existing in _PROVIDER_CACHE
-                if existing[0] == resolved
-                and existing[1] == (device or "")
-                and existing != key
+                if existing[0] == resolved and existing[1] == (device or "") and existing != key
             ]
             for existing in stale:
                 _PROVIDER_CACHE.pop(existing, None)
             provider = LocalTransformersProvider(
-                resolved, device=device, adapter_path=adapter,
+                resolved,
+                device=device,
+                adapter_path=adapter,
             )
             _PROVIDER_CACHE[key] = provider
         return provider
@@ -323,9 +341,7 @@ def adapter_status(model_path: str | Path) -> dict[str, Any]:
         "selected": selected is not None,
         "selected_adapter_path": str(selected) if selected else None,
         "pending_reload": bool(
-            loaded is not None
-            and selected is not None
-            and loaded.adapter_path != selected
+            loaded is not None and selected is not None and loaded.adapter_path != selected
         ),
         "loaded": loaded is not None,
         "applied": bool(loaded is not None and loaded.adapter_applied),

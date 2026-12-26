@@ -4,6 +4,7 @@ These tests are meaningful only on a Linux host with a pinned, approved image.
 They use synthetic canaries, never real secrets. On Windows they skip; that
 skip is NOT evidence of isolation.
 """
+
 from __future__ import annotations
 
 import os
@@ -37,14 +38,19 @@ def sandbox(monkeypatch):
 
 def _contract(workspace: Path, sandbox: DockerCodingSandbox, snapshot: Path, output: Path):
     return CodingSandboxContract(
-        execution_id="canary-1", workspace_id=str(workspace), image=sandbox.image,
+        execution_id="canary-1",
+        workspace_id=str(workspace),
+        image=sandbox.image,
         command=(
-            "python", "-c",
+            "python",
+            "-c",
             "import os; assert os.getuid() == 65534; "
             "assert set(os.listdir('/sys/class/net')) == {'lo'}; "
             "assert 'Seccomp:\\t2' in open('/proc/self/status').read()",
         ),
-        input_dir=str(snapshot), output_dir=str(output), deadline_seconds=60,
+        input_dir=str(snapshot),
+        output_dir=str(output),
+        deadline_seconds=60,
     )
 
 
@@ -93,8 +99,13 @@ def test_container_cleanup_and_artifact_integrity(sandbox, tmp_path):
 
 def test_unverified_backend_never_runs(sandbox, tmp_path):
     with pytest.raises(CodingSandboxUnavailable):
-        sandbox.build_command(CodingSandboxContract(
-            execution_id="bad", workspace_id=str(tmp_path), image="python:latest",
-            command=("-c", "print(1)"), input_dir=str(tmp_path),
-            output_dir=str(tmp_path / "out"),
-        ))
+        sandbox.build_command(
+            CodingSandboxContract(
+                execution_id="bad",
+                workspace_id=str(tmp_path),
+                image="python:latest",
+                command=("-c", "print(1)"),
+                input_dir=str(tmp_path),
+                output_dir=str(tmp_path / "out"),
+            )
+        )
