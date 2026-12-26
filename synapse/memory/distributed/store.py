@@ -12,11 +12,16 @@ class DistributedMemoryStore:
     For the purpose of this phase it forwards calls to a local ``MemoryStore``
     and enforces capability checks.
     """
+
     protocol_version: str = "1.0"
 
     def __init__(self, caps: CapabilityManager):
         self._caps = caps
         self._store = MemoryStore()
+
+    async def close(self) -> None:
+        """Release the underlying connection while its event loop is still running."""
+        await self._store.close()
 
     async def add_long_term(self, category: str, data: Any) -> None:
         await self._caps.check_capability(["memory:write"])
