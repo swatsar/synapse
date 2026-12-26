@@ -151,7 +151,9 @@ markers = [
     "workload: Workload tests",
     "system: System tests",
 ]
-addopts = "-v --tb=short --basetemp=.pytest_temp"
+# Keep temporary workspaces outside the checkout so Git discovery cannot
+# mistake the developer or CI repository for a test project.
+addopts = "-v --tb=short"
 testpaths = [
     "tests",
 ]
