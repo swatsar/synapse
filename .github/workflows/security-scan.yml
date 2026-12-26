@@ -18,13 +18,15 @@ jobs:
     
     - name: Install security tools
       run: |
-        pip install bandit safety semgrep
+        pip install bandit safety==3.8.1 semgrep
     
     - name: Run Bandit
       run: bandit -r synapse/ -f json -o bandit-report.json || true
     
     - name: Run Safety
-      run: safety check -r requirements.txt --json > safety-report.json || true
+      run: |
+        safety check -r requirements.txt --exit-code --save-json safety-report.json
+        python scripts/ci_safety.py requirements.txt safety-report.json
     
     - name: Run Semgrep
       uses: returntocorp/semgrep-action@v1
@@ -34,6 +36,7 @@ jobs:
           p/secrets
     
     - name: Upload reports
+      if: always()
       uses: actions/upload-artifact@v4
       with:
         name: security-reports

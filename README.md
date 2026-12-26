@@ -99,7 +99,7 @@ synapse/
 ├── governance/              # CapabilityPolicyEngine, реестр capabilities
 ├── zero_trust/              # Identity, attestation, policy, enforcement (Phase 8)
 ├── llm/                     # LLMRouter с fallback, priority и timeout
-├── memory/                  # MemoryStore (SQL) + VectorStore (ChromaDB)
+├── memory/                  # MemoryStore (SQL) + VectorStore (SQLite + BM25)
 ├── environment/             # Кроссплатформенный слой: adapters/{windows,linux,macos}
 ├── transport/               # Channel, Message, Protocol
 ├── connectors/              # Telegram, Discord, REST
@@ -153,19 +153,25 @@ synapse/
 
 ## 📦 Зависимости
 
+Версии для установки закреплены в `requirements.txt` и `pyproject.toml`. Обе проверки Safety сверяют отчёт со всеми прямыми зависимостями и требуют ноль пропущенных записей.
+
+Семантическая память хранит новые коллекции в `synapse_vectors.sqlite3` при заданном каталоге. Без каталога документы остаются в памяти процесса. Поиск использует косинусное сходство для векторов одной модели и BM25 для документов без совместимого вектора. Фильтр `where` поддерживает равенство по полям метаданных. Поиск рассчитан на небольшие коллекции.
+
+При переходе с ChromaDB сохраните прежний каталог и повторно проиндексируйте исходные документы. Synapse не читает и не изменяет старую базу автоматически. Установка из нового манифеста не удаляет уже установленные пакеты. Для чистого развёртывания создайте новое окружение.
+
 | Пакет | Версия | Назначение |
 |-------|--------|------------|
-| `fastapi` | ≥0.100 | REST API |
-| `pydantic` | ≥2.0 | Валидация данных |
-| `litellm` | ≥1.0 | LLM abstraction (100+ провайдеров) |
-| `uvicorn` | ≥0.23 | ASGI сервер |
-| `sqlalchemy` | ≥2.0 | ORM |
-| `aiosqlite` | ≥0.19 | SQLite async |
-| `chromadb` | ≥0.4 | Vector memory (семантическая) |
-| `redis` | ≥5.0 | Cache (краткосрочная память) |
-| `asyncpg` | ≥0.29 | PostgreSQL async (долговременная) |
-| `prometheus-client` | ≥0.19 | Метрики |
-| `structlog` | ≥24.0 | Структурированные логи |
+| `fastapi` | 0.168.5 | REST API |
+| `pydantic` | 2.14.4 | Валидация данных |
+| `litellm` | 1.115.1 | LLM abstraction (100+ провайдеров) |
+| `uvicorn` | 0.58.0 | ASGI сервер |
+| `sqlalchemy` | 2.1.10 | ORM |
+| `aiosqlite` | 0.22.1 | SQLite async |
+| `sqlite3` | Python | Косинусный поиск по векторам и поиск BM25 |
+| `redis` | 8.2.1 | Cache (краткосрочная память) |
+| `asyncpg` | 0.32.0 | PostgreSQL async (долговременная) |
+| `prometheus-client` | 0.27.0 | Метрики |
+| `structlog` | 26.1.0 | Структурированные логи |
 
 ---
 

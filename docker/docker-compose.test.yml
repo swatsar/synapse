@@ -9,13 +9,10 @@ services:
     environment:
     - SYNAPSE_ENV=test
     - DATABASE_URL=postgresql://test:test@postgres:5432/synapse_test
-    - VECTOR_DB_URL=http://chromadb:8000
     - PROTOCOL_VERSION=1.0
     - SPEC_VERSION=3.1
     depends_on:
       postgres:
-        condition: service_healthy
-      chromadb:
         condition: service_healthy
     command: pytest tests/ -v -m "integration"
     networks:
@@ -29,19 +26,6 @@ services:
       test:
       - CMD-SHELL
       - pg_isready -U postgres
-      interval: 5s
-      timeout: 5s
-      retries: 5
-    networks:
-    - synapse-network
-  chromadb:
-    image: chromadb/chroma:latest
-    healthcheck:
-      test:
-      - CMD
-      - curl
-      - -f
-      - http://localhost:8000/api/v1/heartbeat
       interval: 5s
       timeout: 5s
       retries: 5

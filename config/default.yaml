@@ -16,7 +16,7 @@ llm:
       timeout_seconds: 30
 
 memory:
-  vector_db: "chromadb"
+  vector_db: "sqlite"
   sql_db: "${DATABASE_URL}"
 
 security:

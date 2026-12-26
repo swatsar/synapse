@@ -94,8 +94,10 @@ jobs:
         python-version: '3.11'
     - name: Install dependencies
       run: |
-        pip install bandit safety
+        pip install bandit safety==3.8.1
     - name: Run Bandit security scan
       run: bandit -r synapse/ -ll --skip B101 -c .bandit
     - name: Run Safety check
-      run: safety check -r requirements.txt --full-report
+      run: |
+        safety check -r requirements.txt --exit-code --save-json safety-report.json
+        python scripts/ci_safety.py requirements.txt safety-report.json

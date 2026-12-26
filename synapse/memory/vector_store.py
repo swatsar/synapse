@@ -1,28 +1,26 @@
-"""Semantic Memory with ChromaDB vector store.
+"""Local semantic memory with cosine retrieval and BM25 fallback.
 
-Protocol Version: 1.0
-Specification: 3.1
-
-Implements the semantic (vector) memory layer using ChromaDB.
-
-When ChromaDB or an embedding backend is unavailable, retrieval degrades
-honestly to BM25 lexical search over the indexed documents. Cryptographic
-hashes are never used as pseudo-embeddings: a hash digest carries no
-semantic similarity signal, so a keyword/FTS fallback is the only correct
-degradation path.
+Persistent collections use a dedicated SQLite file. Existing third-party
+indexes are never opened, converted or overwritten by this implementation.
 """
+
 import hashlib
+import json
 import logging
 import math
+import os
 import re
+import sqlite3
 import time
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 PROTOCOL_VERSION: str = "1.0"
 logger = logging.getLogger(__name__)
 
-_WORD_RE = re.compile(r"[a-z0-9]+")
+_WORD_RE = re.compile(r"[^\W_]+")
 
 
 def _tokenize(text: str) -> list[str]:
@@ -94,18 +92,20 @@ class _BM25Index:
         return ranked[:limit]
 
 
+def _unit_vector(values: list[float] | None) -> list[float] | None:
+    if not values:
+        return None
+    length = math.hypot(*values)
+    if not math.isfinite(length) or length == 0:
+        return None
+    return [float(v) / length for v in values]
+
+
 class VectorMemoryStore:
-    """Semantic memory using ChromaDB for vector similarity search.
+    """Local document store for small collections.
 
-    Provides:
-    - add_document(): embed and store text with metadata
-    - query(): semantic similarity search
-    - delete(): remove documents
-
-    When an embedding backend or ChromaDB is unavailable, every operation
-    degrades to an in-memory BM25 keyword index. The retrieval mode is always
-    reported via :meth:`get_stats` and per-result metadata so callers never
-    mistake lexical fallback for semantic search.
+    A query uses real embeddings from the configured model when available.
+    Keyword results are marked explicitly. Filters match metadata by equality.
     """
 
     protocol_version: str = PROTOCOL_VERSION
@@ -119,162 +119,147 @@ class VectorMemoryStore:
         self.collection_name = collection_name
         self.persist_directory = persist_directory
         self.embedding_model = embedding_model
-        self._client = None
-        self._collection = None
-        self._bm25 = _BM25Index()
-        self._fallback_docs: dict[str, dict[str, Any]] = {}
-        self._initialized = False
-
-    async def _init(self) -> bool:
-        """Initialize ChromaDB connection. Returns True if ChromaDB available."""
-        if self._initialized:
-            return self._client is not None
-        self._initialized = True
-        try:
-            import chromadb
-            if self.persist_directory:
-                self._client = chromadb.PersistentClient(path=self.persist_directory)
-            else:
-                self._client = chromadb.Client()
-            self._collection = self._client.get_or_create_collection(
-                name=self.collection_name,
-                metadata={"hnsw:space": "cosine"},
+        self._documents: dict[str, tuple[str, dict, list[float] | None, str]] = {}
+        self._path = (
+            Path(persist_directory) / "synapse_vectors.sqlite3" if persist_directory else None
+        )
+        self._semantic = False
+        if self._path and (self._path.parent / "chroma.sqlite3").exists():
+            logger.warning(
+                "Legacy Chroma index preserved. Re-index source documents for local search."
             )
-            logger.info("ChromaDB initialized: collection=%s", self.collection_name)
-            return True
-        except ImportError:
-            logger.warning("chromadb not installed — using BM25 keyword fallback")
-            return False
-        except Exception as e:
-            logger.warning("ChromaDB init failed (%s) — using BM25 keyword fallback", e)
-            return False
+
+    @contextmanager
+    def _database(self):
+        if self._path is None:
+            raise RuntimeError("Persistence is not configured")
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self._path, timeout=10)) as db, db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS vectors ("
+                "collection TEXT, doc_id TEXT, text TEXT, metadata TEXT, embedding TEXT, "
+                "model TEXT, PRIMARY KEY (collection, doc_id))"
+            )
+            yield db
+
+    def _rows(self):
+        if self._path is None:
+            return dict(self._documents)
+        with self._database() as db:
+            return {
+                key: (text, json.loads(meta), json.loads(vector), model)
+                for key, text, meta, vector, model in db.execute(
+                    "SELECT doc_id, text, metadata, embedding, model FROM vectors "
+                    "WHERE collection=? ORDER BY rowid",
+                    (self.collection_name,),
+                )
+            }
 
     async def _get_embedding(self, text: str) -> list[float] | None:
-        """Embed text via the configured backend, or return None if unavailable.
-
-        Returning None (rather than a hash-derived pseudo-vector) is what lets
-        callers degrade to lexical retrieval honestly.
-        """
+        if self.embedding_model == "text-embedding-3-small" and not os.getenv("OPENAI_API_KEY"):
+            return None
         try:
             import litellm
-            response = litellm.embedding(model=self.embedding_model, input=[text])
+
+            response = await litellm.aembedding(model=self.embedding_model, input=[text])
             return list(response.data[0]["embedding"])
-        except Exception as e:  # noqa: BLE001 - any backend failure means unavailable
-            logger.debug("embedding backend unavailable (%s) — using keyword fallback", e)
+        except Exception as exc:
+            logger.debug("Embedding backend unavailable (%s)", type(exc).__name__)
             return None
 
     async def add_document(
-        self,
-        text: str,
-        doc_id: str | None = None,
-        metadata: dict | None = None,
+        self, text: str, doc_id: str | None = None, metadata: dict | None = None
     ) -> str:
-        """Embed and store a document."""
         doc_id = doc_id or hashlib.sha256(f"{text}{time.time()}".encode()).hexdigest()[:16]
         meta = {
             "timestamp": datetime.now(UTC).isoformat(),
             "protocol_version": PROTOCOL_VERSION,
             **(metadata or {}),
         }
-
-        chroma_ok = await self._init()
-        if chroma_ok and self._collection is not None:
-            embedding = await self._get_embedding(text)
-            if embedding is not None:
-                try:
-                    self._collection.upsert(
-                        ids=[doc_id],
-                        documents=[text],
-                        embeddings=[embedding],
-                        metadatas=[meta],
-                    )
-                    return doc_id
-                except Exception as e:
-                    logger.warning("ChromaDB upsert failed: %s", e)
-
-        # Honest lexical fallback
-        meta["retrieval"] = "keyword"
-        self._bm25.add(doc_id, text)
-        self._fallback_docs[doc_id] = {"id": doc_id, "text": text, "metadata": meta}
+        vector = _unit_vector(await self._get_embedding(text))
+        if self._path is None:
+            self._documents[doc_id] = (text, meta, vector, self.embedding_model)
+        else:
+            with self._database() as db:
+                db.execute(
+                    "INSERT OR REPLACE INTO vectors "
+                    "(collection, doc_id, text, metadata, embedding, model) VALUES (?,?,?,?,?,?)",
+                    (
+                        self.collection_name,
+                        doc_id,
+                        text,
+                        json.dumps(meta, allow_nan=False),
+                        json.dumps(vector, allow_nan=False),
+                        self.embedding_model,
+                    ),
+                )
+        self._semantic = vector is not None
         return doc_id
 
     async def query(
-        self,
-        query_text: str,
-        limit: int = 5,
-        where: dict | None = None,
+        self, query_text: str, limit: int = 5, where: dict | None = None
     ) -> list[dict[str, Any]]:
-        """Semantic similarity search, degrading to BM25 keyword search."""
-        chroma_ok = await self._init()
-        if chroma_ok and self._collection is not None:
-            embedding = await self._get_embedding(query_text)
-            if embedding is not None:
-                try:
-                    kwargs: dict[str, Any] = {
-                        "query_embeddings": [embedding],
-                        "n_results": min(limit, max(1, self._collection.count())),
-                        "include": ["documents", "metadatas", "distances"],
-                    }
-                    if where:
-                        kwargs["where"] = where
-                    result = self._collection.query(**kwargs)
-                    docs = result.get("documents", [[]])[0]
-                    metas = result.get("metadatas", [[]])[0]
-                    dists = result.get("distances", [[]])[0]
-                    out = []
-                    for doc, meta, dist in zip(docs, metas, dists):
-                        m = dict(meta or {})
-                        m.setdefault("retrieval", "vector")
-                        out.append({
-                            "id": m.get("id", ""),
-                            "text": doc,
-                            "metadata": m,
-                            "score": round(1.0 - dist, 4),
-                            "protocol_version": PROTOCOL_VERSION,
-                        })
-                    return out
-                except Exception as e:
-                    logger.warning("ChromaDB query failed: %s", e)
+        if limit <= 0:
+            return []
+        rows = {
+            key: row
+            for key, row in self._rows().items()
+            if all(k in row[1] and row[1][k] == v for k, v in (where or {}).items())
+        }
+        if not rows:
+            return []
+        query = None
+        if any(v and m == self.embedding_model for _, _, v, m in rows.values()):
+            query = _unit_vector(await self._get_embedding(query_text))
 
-        # BM25 keyword fallback
-        ranked = self._bm25.search(query_text, limit=limit)
+        scores = []
+        index = _BM25Index()
+        for key, (text, _, vector, model) in rows.items():
+            if query and vector and model == self.embedding_model and len(vector) == len(query):
+                scores.append((key, math.fsum(a * b for a, b in zip(query, vector)), "vector"))
+            else:
+                index.add(key, text)
+        self._semantic = bool(scores)
+        scores.sort(key=lambda row: row[1], reverse=True)
+        # Cosine and BM25 scores use different scales. Fill remaining slots
+        # with lexical results without comparing the two metrics.
+        if len(scores) < limit:
+            scores.extend((key, score, "keyword") for key, score in index.search(query_text, limit))
         return [
             {
-                "id": doc_id,
-                "text": self._fallback_docs[doc_id]["text"],
-                "metadata": self._fallback_docs[doc_id]["metadata"],
+                "id": key,
+                "text": rows[key][0],
+                "metadata": {**rows[key][1], "retrieval": mode},
                 "score": round(score, 4),
                 "protocol_version": PROTOCOL_VERSION,
             }
-            for doc_id, score in ranked
+            for key, score, mode in scores[:limit]
         ]
 
     async def delete(self, doc_id: str) -> bool:
-        """Remove a document by ID."""
-        chroma_ok = await self._init()
-        if chroma_ok and self._collection is not None:
-            try:
-                self._collection.delete(ids=[doc_id])
-                self._bm25.remove(doc_id)
-                self._fallback_docs.pop(doc_id, None)
-                return True
-            except Exception as _exc:  # noqa
-                pass  # noqa: silenced - _exc
-        return self._bm25.remove(doc_id) and self._fallback_docs.pop(doc_id, None) is not None
+        if self._path is None:
+            return self._documents.pop(doc_id, None) is not None
+        with self._database() as db:
+            return (
+                db.execute(
+                    "DELETE FROM vectors WHERE collection=? AND doc_id=?",
+                    (self.collection_name, doc_id),
+                ).rowcount
+                == 1
+            )
 
     async def count(self) -> int:
-        """Return total document count."""
-        chroma_ok = await self._init()
-        if chroma_ok and self._collection is not None:
-            try:
-                return self._collection.count()
-            except Exception as _exc:  # noqa
-                pass  # noqa: silenced - _exc
-        return len(self._bm25)
+        if self._path is None:
+            return len(self._documents)
+        with self._database() as db:
+            return db.execute(
+                "SELECT COUNT(*) FROM vectors WHERE collection=?", (self.collection_name,)
+            ).fetchone()[0]
 
     def get_stats(self) -> dict[str, Any]:
         return {
             "collection": self.collection_name,
-            "backend": "chromadb" if self._client else "bm25_keyword",
+            "backend": "sqlite" if self._path else "memory",
+            "semantic_retrieval": self._semantic,
             "protocol_version": PROTOCOL_VERSION,
         }

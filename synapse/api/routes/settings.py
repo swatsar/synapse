@@ -105,12 +105,13 @@ async def update_security_settings(data: SecuritySettingsUpdate):
 async def get_memory_settings(request: Request):
     memory = _memory(request)
     vector = getattr(memory, "vector_store", None)
+    stats = vector.get_stats() if vector is not None else {}
     return {
         "settings": {
             "sql_db": "sqlite",
             "persistent": memory.db_path != ":memory:",
-            "vector_db": "chromadb" if vector is not None else None,
-            "semantic_retrieval": bool(getattr(vector, "_collection", None)),
+            "vector_db": stats.get("backend"),
+            "semantic_retrieval": bool(stats.get("semantic_retrieval")),
         },
         "protocol_version": PROTOCOL_VERSION,
     }

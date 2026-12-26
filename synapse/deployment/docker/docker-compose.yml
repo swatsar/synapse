@@ -34,14 +34,9 @@ services:
       timeout: 5s
       retries: 5
 
-  synapse-vector:
-    image: chromadb/chroma:latest
-    ports:
-      - "8001:8000"
-    volumes:
-      - chroma-data:/chroma/data
 
 volumes:
   synapse-data:
   postgres-data:
+  # Retain the legacy volume definition. No service writes to it.
   chroma-data:
