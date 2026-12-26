@@ -1,5 +1,7 @@
 """The Actions coverage summary must validate every matrix result independently."""
 
+import json
+
 import pytest
 
 from scripts.ci_coverage import coverage_summary
@@ -10,10 +12,8 @@ pytestmark = pytest.mark.unit
 def _report(root, version, covered):
     folder = root / f"coverage-{version}"
     folder.mkdir()
-    (folder / "coverage.xml").write_text(
-        f'<coverage lines-valid="100" lines-covered="{covered}" line-rate="{covered / 100}"/>',
-        encoding="utf-8",
-    )
+    totals = {"num_statements": 100, "covered_lines": covered, "percent_covered": covered}
+    (folder / "coverage.json").write_text(json.dumps({"totals": totals}), encoding="utf-8")
 
 
 def test_summary_checks_each_python_version(tmp_path):
@@ -34,8 +34,10 @@ def test_invalid_or_below_threshold_report_fails(tmp_path, covered):
 
 def test_inconsistent_rate_fails(tmp_path):
     _report(tmp_path, "3.11", 90)
-    report = tmp_path / "coverage-3.11" / "coverage.xml"
-    report.write_text(report.read_text().replace('line-rate="0.9"', 'line-rate="0.1"'))
+    report = tmp_path / "coverage-3.11" / "coverage.json"
+    data = json.loads(report.read_text(encoding="utf-8"))
+    data["totals"]["percent_covered"] = 10
+    report.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(ValueError, match="Inconsistent"):
         coverage_summary(tmp_path, ("3.11",), 80)
 

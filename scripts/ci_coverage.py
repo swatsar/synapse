@@ -1,11 +1,11 @@
-"""Check every Cobertura report and publish a GitHub Actions job summary."""
+"""Check every coverage.py JSON report and publish a GitHub Actions job summary."""
 
 import argparse
+import json
 import math
 import os
 import tomllib
 from pathlib import Path
-from xml.etree import ElementTree
 
 
 def coverage_summary(directory: Path, versions: tuple[str, ...], threshold: float) -> str:
@@ -18,15 +18,20 @@ def coverage_summary(directory: Path, versions: tuple[str, ...], threshold: floa
         "| --- | ---: | ---: | ---: |",
     ]
     for version in versions:
-        report = directory / f"coverage-{version}" / "coverage.xml"
-        root = ElementTree.parse(report).getroot()
-        total = int(root.attrib["lines-valid"])
-        covered = int(root.attrib["lines-covered"])
-        if root.tag != "coverage" or not 0 <= covered <= total or total == 0:
+        report = directory / f"coverage-{version}" / "coverage.json"
+        totals = json.loads(report.read_text(encoding="utf-8"))["totals"]
+        total = totals["num_statements"]
+        covered = totals["covered_lines"]
+        if (
+            type(total) is not int
+            or type(covered) is not int
+            or not 0 <= covered <= total
+            or not total
+        ):
             raise ValueError(f"Invalid coverage counts for Python {version}")
         rate = covered / total
-        # coverage.py rounds the XML rate to four significant digits.
-        if not math.isclose(rate, float(root.attrib["line-rate"]), abs_tol=0.0001):
+        percentage = totals.get("percent_statements_covered", totals["percent_covered"])
+        if not math.isclose(100 * rate, percentage, abs_tol=0.0001):
             raise ValueError(f"Inconsistent coverage rate for Python {version}")
         if 100 * covered < threshold * total:
             raise ValueError(f"Python {version} coverage {rate:.2%} is below {threshold:g}%")

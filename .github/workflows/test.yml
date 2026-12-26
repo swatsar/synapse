@@ -52,16 +52,18 @@ jobs:
 
     - name: Run tests
       run: |
-        python -m pytest tests/ -v --cov=synapse --cov-report=xml --cov-report=html
+        python -m pytest tests/ -v --cov=synapse --cov-report=xml --cov-report=json --cov-report=html
       env:
         DATABASE_URL: postgresql://postgres:test@localhost:5432/synapse_test
 
     - name: Save coverage report
-      if: always() && hashFiles('coverage.xml') != ''
+      if: always() && hashFiles('coverage.xml', 'coverage.json') != ''
       uses: actions/upload-artifact@v4
       with:
         name: coverage-${{ matrix.python-version }}
-        path: coverage.xml
+        path: |
+          coverage.xml
+          coverage.json
         retention-days: 7
 
   coverage:
