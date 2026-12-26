@@ -143,10 +143,16 @@ class RuntimeFixture:
             "--enroll-token", token,
         ], self.env, node_dir / "node.log")
         store = NodeRuntimeStore(self.root / "node_runtime.sqlite3")
-        deadline = time.time() + 20
-        while time.time() < deadline and store.get_node(node_id) is None:
+        # The server persists the node before the client receives its certificate.
+        # The daemon writes identity.json last, after both TLS files are closed.
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if self.node.poll() is not None:
+                pytest.fail(f"Node exited during enrollment: {self.log_tail()}")
+            if (node_dir / "identity.json").is_file() and store.get_node(node_id) is not None:
+                return token, str(node_dir)
             time.sleep(0.1)
-        return token, str(node_dir)
+        pytest.fail(f"Node enrollment did not finish: {self.log_tail()}")
 
     def trust(self, node_id: str) -> None:
         store = NodeRuntimeStore(self.root / "node_runtime.sqlite3")
@@ -297,7 +303,7 @@ def test_forged_and_stale_receipts_are_rejected_over_network(runtime):
     from datetime import UTC, datetime, timedelta
 
     deadline = (datetime.now(UTC) + timedelta(minutes=1)).isoformat()
-    dispatch = store.create_dispatch(
+    store.create_dispatch(
         {
             "invocation_id": "forged-inv",
             "task_id": "task",
@@ -312,7 +318,6 @@ def test_forged_and_stale_receipts_are_rejected_over_network(runtime):
         },
         fencing_generation=7,
     )
-    from synapse.node.store import NodeRuntimeStore as NRS
 
     receipt = {
         "invocation_id": "forged-inv",
